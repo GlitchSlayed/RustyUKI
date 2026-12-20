@@ -246,11 +246,7 @@ def main():
         args.work_dir.mkdir(parents=True, exist_ok=True)
     args.artifacts_dir.mkdir(parents=True, exist_ok=True)
     base = ensure_cached_image(args.release, args.cache_dir)
-    cases = ["negative"]
-    if args.scenario == "all":
-        cases.extend(SCENARIOS)
-    elif args.scenario != "negative":
-        cases.append(args.scenario)
+    cases = ["negative", *SCENARIOS] if args.scenario == "all" else [args.scenario]
     rows = []
     failed = False
     with tempfile.TemporaryDirectory(dir=args.work_dir, prefix="rustyuki-vm-") as work:

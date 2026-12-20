@@ -141,7 +141,8 @@ its committed revision.
 
 The complete Fedora 45 suite runs nightly, on demand, and as part of official
 release qualification. Manual runs also support Fedora 44 and individual
-scenarios. The harness uses disposable QEMU overlays, OVMF variable files, and
+scenarios. GitHub Actions runs each scenario as an independent job. The
+harness uses disposable QEMU overlays, OVMF variable files, and
 a dedicated 2 GiB GPT ESP mounted at `/efi` inside each guest. It verifies the
 downloaded Fedora Cloud image against the pinned manifest and uses KVM when
 available.

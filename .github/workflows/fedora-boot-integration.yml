@@ -36,10 +36,36 @@ permissions:
   contents: read
 
 jobs:
-  vm-integration-tests:
-    name: Fedora ${{ inputs.fedora_version || '45' }} UEFI Boot
+  select-scenarios:
+    name: Select boot scenarios
     runs-on: ubuntu-24.04
-    timeout-minutes: 115
+    timeout-minutes: 5
+    outputs:
+      scenarios: ${{ steps.select.outputs.scenarios }}
+    steps:
+      - id: select
+        env:
+          VM_SCENARIO: ${{ inputs.scenario || 'all' }}
+          VM_BACKEND: ${{ inputs.boot_backend || 'both' }}
+        run: |
+          case "$VM_SCENARIO:$VM_BACKEND" in
+            all:both) scenarios='["negative","A","B","C","D"]' ;;
+            all:systemd-boot) scenarios='["negative","A"]' ;;
+            all:direct) scenarios='["negative","B"]' ;;
+            A:*|B:*|C:*|D:*|negative:*) scenarios=$(jq -cn --arg scenario "$VM_SCENARIO" '[$scenario]') ;;
+            *) echo "::error::Unknown scenario or backend"; exit 1 ;;
+          esac
+          echo "scenarios=$scenarios" >> "$GITHUB_OUTPUT"
+
+  vm-integration-tests:
+    needs: select-scenarios
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: ${{ fromJSON(needs.select-scenarios.outputs.scenarios) }}
+    name: Fedora ${{ inputs.fedora_version || '45' }} UEFI (${{ matrix.scenario }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
         with:
@@ -57,20 +83,13 @@ jobs:
           path: tests/vm/cache
           key: fedora-vm-${{ inputs.fedora_version || '45' }}-${{ hashFiles('scripts/fedora_image_manifest.json') }}
       - name: Build release binary
+        if: matrix.scenario != 'negative'
         run: cargo build --release --locked
       - name: Run Fedora VM scenarios
         env:
           FEDORA_RELEASE: ${{ inputs.fedora_version || '45' }}
-          VM_SCENARIO: ${{ inputs.scenario || 'all' }}
-          VM_BACKEND: ${{ inputs.boot_backend || 'both' }}
-        run: |
-          if [[ "$VM_SCENARIO" == all ]]; then
-            case "$VM_BACKEND" in
-              systemd-boot) VM_SCENARIO=A ;;
-              direct) VM_SCENARIO=B ;;
-            esac
-          fi
-          python3 -B scripts/verify_fedora_vm.py --release "$FEDORA_RELEASE" --scenario "$VM_SCENARIO"
+          VM_SCENARIO: ${{ matrix.scenario }}
+        run: python3 -B scripts/verify_fedora_vm.py --release "$FEDORA_RELEASE" --scenario "$VM_SCENARIO"
       - name: Write job summary
         if: always()
         run: |
@@ -82,6 +101,6 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: fedora-${{ inputs.fedora_version || '45' }}-vm-logs-${{ github.run_attempt }}
+          name: fedora-${{ inputs.fedora_version || '45' }}-vm-${{ matrix.scenario }}-logs-${{ github.run_attempt }}
           path: artifacts/vm_logs/
           if-no-files-found: warn
