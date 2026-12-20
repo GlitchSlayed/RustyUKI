@@ -1,40 +1,51 @@
 #!/usr/bin/env bash
-set -uo pipefail
+# SPDX-License-Identifier: MIT
+set -euo pipefail
 
-COMMAND="${1:-}"
-KERNEL_VER="${2:-unknown}"
-ENTRY_DIR_ABS="${3:-}"
-KERNEL_IMAGE="${4:-}"
+RUSTYUKI_BIN=/usr/bin/rustyuki
+RUSTYUKI_CONFIG=/etc/rustyuki/config.toml
+STATE_DIR=/var/lib/uki-build/pending-failures
 
-RUSTYUKI_BIN="/usr/bin/rustyuki"
-CONFIG_FILE="/etc/rustyuki/config.toml"
-FAILURE_LOG_DIR="/var/lib/uki-build/pending-failures"
-
-if [[ ! -x "${RUSTYUKI_BIN}" ]]; then
-    echo "rustyuki: binary not found at ${RUSTYUKI_BIN}, skipping"
-    exit 0
-fi
-
-mkdir -p "${FAILURE_LOG_DIR}"
-
-case "${COMMAND}" in
-    add)
-        echo "rustyuki: generating unified kernel image for ${KERNEL_VER}..."
-        if ! "${RUSTYUKI_BIN}" --config "${CONFIG_FILE}" generate --kernel-version "${KERNEL_VER}"; then
-            echo "ERROR: rustyuki failed generating UKI for ${KERNEL_VER}" >&2
-            echo "$(date -Iseconds): generate failed for ${KERNEL_VER}" > "${FAILURE_LOG_DIR}/${KERNEL_VER}.failed"
-            # Do not abort package scriptlet with non-zero exit to avoid breaking RPM transactions,
-            # but preserve explicit failure state in failure directory.
-            exit 0
-        fi
-        rm -f "${FAILURE_LOG_DIR}/${KERNEL_VER}.failed"
-        ;;
+case "${1:-}" in
     remove)
-        echo "rustyuki: reconciling UKI images following removal of ${KERNEL_VER}..."
-        "${RUSTYUKI_BIN}" --config "${CONFIG_FILE}" reconcile || true
-        rm -f "${FAILURE_LOG_DIR}/${KERNEL_VER}.failed"
-        ;;
-    *)
+        # The package manager may still be removing the files. A removed
+        # RPM does not tell us whether its UKI is the known-good boot target.
+        printf 'rustyuki: retaining UKIs and boot entries during kernel removal\n' >&2
         exit 0
         ;;
+    add) ;;
+    *) exit 0 ;;
 esac
+
+KERNEL_VER="${2:-}"
+if [[ ! $KERNEL_VER =~ ^[a-zA-Z0-9][a-zA-Z0-9._+~-]{0,126}$ ]]; then
+    printf 'rustyuki: missing or invalid kernel version\n' >&2
+    exit 1
+fi
+if [[ ! -x $RUSTYUKI_BIN ]]; then
+    printf 'rustyuki: binary unavailable at %s\n' "$RUSTYUKI_BIN" >&2
+    exit 1
+fi
+
+mkdir -p -- "$STATE_DIR"
+marker="$STATE_DIR/$KERNEL_VER.failed"
+exec 9>"$STATE_DIR/.kernel-update.lock"
+if ! flock -n 9; then
+    printf 'rustyuki: another kernel update is in progress; not arming %s\n' "$KERNEL_VER" >&2
+    exit 1
+fi
+if [[ ! -r $RUSTYUKI_CONFIG ]]; then
+    printf 'rustyuki: configuration unavailable at %s\n' "$RUSTYUKI_CONFIG" >&2
+    exit 1
+fi
+
+if "$RUSTYUKI_BIN" --config "$RUSTYUKI_CONFIG" kernel-update --kernel-version "$KERNEL_VER"; then
+    rm -f -- "$marker"
+else
+    status=$?
+    printf 'rustyuki: kernel %s was not armed (exit %d); review the previous boot target before retrying\n' "$KERNEL_VER" "$status" >&2
+    if ! printf 'kernel %s not armed (exit %d); review logs before retrying\n' "$KERNEL_VER" "$status" > "$marker"; then
+        printf 'rustyuki: could not write failure marker %s\n' "$marker" >&2
+    fi
+    exit "$status"
+fi

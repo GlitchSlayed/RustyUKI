@@ -137,3 +137,14 @@ When running `sudo rustyuki status`, RustyUKI inspects your root partition's GPT
 | `arm` / `armv7` | `69dad710-2ce4-4e3c-b16c-21a1d49abed3` |
 | `x86` / `i386` | `44479540-f297-41b2-9af7-d131d5f0458a` |
 | `riscv64` | `72ec70a6-cf74-40e6-bd49-4bda08e8f224` |
+
+
+### Older artifact digests
+
+The `uki_sha256` field now records standard SHA-256 over the complete UKI.
+Manifests produced by older builds used an incompatible value even when it
+looked like 64 hexadecimal digits. An old manifest is not evidence that the
+existing EFI bytes are authentic. To regenerate it, verify the intended
+inputs and rebuild the UKI with the fixed RustyUKI in a safe maintenance
+workflow. Compare the new manifest value against `sha256sum path/to/image.efi`.
+Do not bless an existing untrusted file by just replacing its digest.

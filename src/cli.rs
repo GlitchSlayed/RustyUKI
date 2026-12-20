@@ -43,7 +43,13 @@ pub enum Commands {
     Rollback(RollbackArgs),
     /// Reconcile UKIs for all installed kernels and prune stale artifacts.
     Reconcile,
-    /// Install kernel-install hook so reconcile runs on kernel updates.
+    /// Build a new kernel for a one-time boot without replacing the working path.
+    KernelUpdate {
+        /// Newly installed kernel version.
+        #[arg(long)]
+        kernel_version: String,
+    },
+    /// Install the guarded kernel-install hook.
     InstallHook(InstallHookArgs),
     /// Show current operational status, boot backend, and resolved settings.
     Status,

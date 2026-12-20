@@ -31,64 +31,40 @@ pub fn install_kernel_update_hook(binary: &Path, config: &Path, plugin_path: &Pa
 
 /// Renders the bash plugin script for kernel-install.
 pub fn render_kernel_install_plugin(binary: &Path, config: &Path) -> Result<String> {
-    let bin = binary
-        .to_str()
-        .with_context(|| format!("binary path is non-UTF8: {}", binary.display()))?;
-    let cfg = config
-        .to_str()
-        .with_context(|| format!("config path is non-UTF8: {}", config.display()))?;
+    render_plugin(
+        binary,
+        config,
+        Path::new("/var/lib/uki-build/pending-failures"),
+    )
+}
 
-    Ok(format!(
-        r#"#!/usr/bin/env bash
-set -uo pipefail
+fn render_plugin(binary: &Path, config: &Path, state: &Path) -> Result<String> {
+    fn shell_path(path: &Path) -> Result<String> {
+        let value = path
+            .to_str()
+            .with_context(|| format!("hook path is non-UTF8: {}", path.display()))?;
+        Ok(format!("'{}'", value.replace('\'', "'\\''")))
+    }
 
-COMMAND="${{1:-}}"
-KERNEL_VER="${{2:-unknown}}"
-ENTRY_DIR_ABS="${{3:-}}"
-KERNEL_IMAGE="${{4:-}}"
-
-RUSTYUKI_BIN="{bin}"
-RUSTYUKI_CONFIG="{cfg}"
-STATE_DIR="/var/lib/uki-build/pending-failures"
-
-log() {{
-  echo "[rustyuki-hook] $*" >&2
-}}
-
-if [[ ! -x "$RUSTYUKI_BIN" ]]; then
-  log "RustyUKI binary not executable: $RUSTYUKI_BIN"
-  exit 0
-fi
-
-case "$COMMAND" in
-  add)
-    log "kernel add: $KERNEL_VER — generating and deploying UKI"
-    if ! "$RUSTYUKI_BIN" --config "$RUSTYUKI_CONFIG" install --kernel-version "$KERNEL_VER"; then
-      log "warning: UKI build failed for kernel $KERNEL_VER; logging to failure registry"
-      mkdir -p "$STATE_DIR"
-      echo "Failed at $(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$STATE_DIR/$KERNEL_VER.failed"
-    else
-      rm -f "$STATE_DIR/$KERNEL_VER.failed" 2>/dev/null || true
-    fi
-    ;;
-  remove)
-    log "kernel remove: $KERNEL_VER — reconciling remaining UKIs"
-    if ! "$RUSTYUKI_BIN" --config "$RUSTYUKI_CONFIG" reconcile; then
-      log "warning: reconcile failed after removing kernel $KERNEL_VER; logging to failure registry"
-      mkdir -p "$STATE_DIR"
-      echo "Reconcile failure after removing $KERNEL_VER at $(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$STATE_DIR/reconcile.failed"
-    fi
-    rm -f "$STATE_DIR/$KERNEL_VER.failed" 2>/dev/null || true
-    ;;
-  *)
-    log "unknown command '$COMMAND' — skipping"
-    ;;
-esac
-
-# Always exit 0 to protect DNF/RPM package transaction integrity
-exit 0
-"#
-    ))
+    let bin = shell_path(binary)?;
+    let config = shell_path(config)?;
+    let state = shell_path(state)?;
+    Ok(include_str!("../packaging/90-rustyuki.install")
+        .replacen(
+            "RUSTYUKI_BIN=/usr/bin/rustyuki",
+            &format!("RUSTYUKI_BIN={bin}"),
+            1,
+        )
+        .replacen(
+            "RUSTYUKI_CONFIG=/etc/rustyuki/config.toml",
+            &format!("RUSTYUKI_CONFIG={config}"),
+            1,
+        )
+        .replacen(
+            "STATE_DIR=/var/lib/uki-build/pending-failures",
+            &format!("STATE_DIR={state}"),
+            1,
+        ))
 }
 
 /// Installs the systemd boot confirmation service unit.
@@ -132,7 +108,62 @@ mod tests {
         assert!(script.contains("pending-failures"));
         assert!(script.contains("--config \"$RUSTYUKI_CONFIG\""));
         assert!(script.contains("KERNEL_VER"));
-        assert!(script.contains("install --kernel-version"));
+        assert!(script.contains("kernel-update --kernel-version"));
+    }
+
+    #[test]
+    fn hook_executes_exact_args_preserves_failure_and_never_prunes() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let binary = tmp.path().join("binary's path");
+        let config = tmp.path().join("test config");
+        let log = tmp.path().join("calls");
+        let state = tmp.path().join("pending failures");
+        let script = tmp.path().join("90-rustyuki.install");
+        fs::write(
+            &binary,
+            "#!/bin/bash\nprintf '%s\\n' \"$@\" > \"$LOG\"\nexit \"$EXIT\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&config, "").unwrap();
+        fs::write(
+            &script,
+            super::render_plugin(&binary, &config, &state).unwrap(),
+        )
+        .unwrap();
+        let run = |args: &[&str], status: &str| {
+            Command::new("bash")
+                .arg(&script)
+                .args(args)
+                .env("LOG", &log)
+                .env("EXIT", status)
+                .output()
+                .unwrap()
+        };
+
+        let failed = run(&["add", "6.12.2"], "42");
+        assert_eq!(failed.status.code(), Some(42));
+        let marker = state.join("6.12.2.failed");
+        assert!(marker.is_file());
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            format!(
+                "--config\n{}\nkernel-update\n--kernel-version\n6.12.2\n",
+                config.display()
+            ),
+        );
+        fs::remove_file(&log).unwrap();
+        assert!(run(&["remove", "6.12.2"], "42").status.success());
+        assert!(!log.exists());
+        assert!(marker.is_file());
+        assert!(!run(&["add", "../not-a-kernel"], "0").status.success());
+        assert!(!log.exists());
+        assert!(run(&["add", "6.12.2"], "0").status.success());
+        assert!(!marker.exists());
     }
 
     #[test]

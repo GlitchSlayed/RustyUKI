@@ -115,6 +115,21 @@ fn run() -> Result<()> {
             reconcile(&runner, &cfg, &settings)?;
             println!("reconcile complete");
         }
+        Commands::KernelUpdate { kernel_version } => {
+            require_root_if_live(false)?;
+            anyhow::ensure!(!cli.dry_run, "kernel-update does not support dry-run");
+            let uname = current_kernel(&runner)?;
+            let settings = resolve_generate_settings(
+                &cfg,
+                &GenerateArgs {
+                    kernel_version: Some(kernel_version.clone()),
+                    ..GenerateArgs::default()
+                },
+                &uname,
+            );
+            let path = rustyuki::kernel_update::apply(&runner, &cfg, &settings, &uname)?;
+            println!("armed one-time UKI trial: {}", path.display());
+        }
         Commands::InstallHook(args) => {
             require_root_if_live(is_offline)?;
             let binary = args.binary_path.clone().unwrap_or_else(|| {

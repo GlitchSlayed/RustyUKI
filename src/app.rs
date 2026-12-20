@@ -7,7 +7,8 @@ use crate::cmdline::{resolve_cmdline, CmdlineSettings};
 use crate::config::AppConfig;
 use crate::esp::{dps_root_guid, validate_esp_preflight};
 use crate::install::{
-    install_uki_to_esp, list_installed_ukis, prune_stale_ukis, rollback_kernel_uki,
+    install_new_uki_to_esp, install_uki_to_esp, list_installed_ukis, prune_stale_ukis,
+    rollback_kernel_uki,
 };
 use crate::kernel::{discover_installed_kernels, resolve_target_kernel};
 use crate::model::{BootBackendType, KernelInfo};
@@ -84,6 +85,30 @@ pub fn generate(
     settings: &GenerateSettings,
     boot_once: bool,
 ) -> Result<(PathBuf, String)> {
+    let installed = build_and_deploy(runner, cfg, settings, false)?;
+    let backend = create_backend(settings.backend);
+    let activation = backend.activate(
+        runner,
+        &installed,
+        &settings.esp_path,
+        boot_once,
+        settings.sysroot.is_some(),
+    )?;
+    let entry_num = activation.entry_id.unwrap_or_else(|| "0000".to_string());
+    info!(
+        "UKI operation complete: {} -> entry {}",
+        installed.path.display(),
+        entry_num
+    );
+    Ok((installed.path, entry_num))
+}
+
+pub(crate) fn build_and_deploy(
+    runner: &dyn CommandRunner,
+    cfg: &AppConfig,
+    settings: &GenerateSettings,
+    new_only: bool,
+) -> Result<crate::model::InstalledUki> {
     let is_offline = settings.sysroot.is_some();
     validate_esp_preflight(&settings.esp_path, &settings.output_dir, is_offline)?;
 
@@ -128,32 +153,16 @@ pub fn generate(
         },
     )?;
 
-    // Deploy to target ESP output directory
-    let installed = install_uki_to_esp(
-        &artifact,
-        &settings.output_dir,
-        settings.backend,
-        cfg.bootloader.keep_backup,
-    )?;
-
-    let backend = create_backend(settings.backend);
-    let activation = backend.activate(
-        runner,
-        &installed,
-        &settings.esp_path,
-        boot_once,
-        is_offline,
-    )?;
-
-    let entry_num = activation.entry_id.unwrap_or_else(|| "0000".to_string());
-
-    info!(
-        "UKI operation complete: {} -> entry {}",
-        installed.path.display(),
-        entry_num
-    );
-
-    Ok((installed.path, entry_num))
+    if new_only {
+        install_new_uki_to_esp(&artifact, &settings.output_dir, settings.backend)
+    } else {
+        install_uki_to_esp(
+            &artifact,
+            &settings.output_dir,
+            settings.backend,
+            cfg.bootloader.keep_backup,
+        )
+    }
 }
 
 /// Executes full install flow: generate, deploy, enable confirmation service, activate.

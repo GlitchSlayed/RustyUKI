@@ -1,121 +1,30 @@
-# Automated Kernel Updates & Hooks
+# Automated kernel updates
 
-RustyUKI integrates with Fedora's standard `kernel-install` framework to automate UKI lifecycle management. When enabled, kernel package transactions (`dnf update kernel`, `dnf remove kernel`) build, update, or prune UKIs automatically.
+The RPM and `rustyuki install-hook` install the same `kernel-install` hook.
+An `add` event builds the newly installed kernel, installs its versioned UKI
+without replacing an existing one, and requests **one boot only**. Direct UEFI
+uses `BootNext`; systemd-boot uses `bootctl set-oneshot` without replacing the
+boot manager. Neither changes the persistent default or prunes prior UKIs.
 
----
+Before enabling automated updates, boot the known-good persistent target.
+On systemd-boot, the running RustyUKI entry must be pinned by exact name
+(`linux-<running-version>.efi`) in the EFI default or `loader.conf`; a glob
+such as `linux-*` can otherwise adopt a new image after a failed trial.
+The hook refuses to arm over pending one-time settings, overwrite the
+running kernel, reuse an existing target, or proceed when it cannot verify
+the existing default. The new kernel's normal installed files must be present.
 
-## Installation
+A failed build or activation returns a nonzero exit status and records it in
+`/var/lib/uki-build/pending-failures/<kernel-version>.failed`. A failed
+activation may leave a new image installed but unarmed. Check the reported
+error, `rustyuki status`, and the previous boot target before retrying. Do not
+blindly remove files from the ESP or rerun `reconcile` as a retry.
 
-To activate automatic UKI updates, run:
+Kernel removal deliberately leaves UKIs, boot entries, and failure markers
+untouched. Review them and available ESP space as a separate maintenance
+step. This keeps an RPM removal from taking away the known-good boot image.
 
-```bash
-sudo rustyuki install-hook
-```
-
-This creates an executable plugin script at:
-```
-/usr/lib/kernel/install.d/90-rustyuki.install
-```
-
-### Custom Hook Paths
-
-You can override the target location or the binary path called by the hook:
-
-```bash
-sudo rustyuki install-hook \
-  --plugin-path /etc/kernel/install.d/90-rustyuki.install \
-  --binary-path /usr/bin/rustyuki \
-  --config /etc/rustyuki/config.toml
-```
-
-> [!NOTE]
-> Scripts in `/etc/kernel/install.d/` take precedence over scripts with the same filename in `/usr/lib/kernel/install.d/`.
-
----
-
-## Failure Visibility and Recovery Architecture
-
-In standard package manager workflows (`dnf`, `rpm`), failing a transaction with a non-zero exit code during post-install scriptlets can leave the RPM database corrupted or leave the kernel half-installed. Conversely, silently ignoring failures causes the system to boot into an outdated or missing kernel without the administrator knowing.
-
-RustyUKI resolves this dilemma with **explicit persistent failure tracking**:
-
-1. **Failure Registry Directory**:
-   When UKI generation fails inside `kernel-install`, the hook records the failure into:
-   ```
-   /var/lib/uki-build/pending-failures/<kernel-version>.failed
-   ```
-   This file records the failure timestamp, kernel release, and diagnostic cause.
-
-2. **Transaction Stability**:
-   The scriptlet exits cleanly (`0`) so that RPM finishes package installation safely without aborting other scriptlets.
-
-3. **Retryable Reconciliation**:
-   Administrators and monitoring services can query `rustyuki status`, which flags pending build failures in red. Running `sudo rustyuki reconcile` automatically attempts to re-build any pending failed UKIs once underlying issues (e.g. disk space or missing packages) are resolved.
-
-4. **Failure Clearance**:
-   Upon a successful build or when a failed kernel is removed, the `.failed` marker is automatically removed.
-
----
-
-## Plugin Script Implementation
-
-The generated plugin script is structured as follows:
-
-```bash
-#!/usr/bin/env bash
-set -uo pipefail
-
-COMMAND="${1:-}"
-KERNEL_VER="${2:-unknown}"
-ENTRY_DIR_ABS="${3:-}"
-KERNEL_IMAGE="${4:-}"
-
-RUSTYUKI_BIN="/usr/bin/rustyuki"
-CONFIG_FILE="/etc/rustyuki/config.toml"
-FAILURE_LOG_DIR="/var/lib/uki-build/pending-failures"
-
-if [[ ! -x "${RUSTYUKI_BIN}" ]]; then
-    echo "rustyuki: binary not found at ${RUSTYUKI_BIN}, skipping"
-    exit 0
-fi
-
-mkdir -p "${FAILURE_LOG_DIR}"
-
-case "${COMMAND}" in
-    add)
-        echo "rustyuki: generating unified kernel image for ${KERNEL_VER}..."
-        if ! "${RUSTYUKI_BIN}" --config "${CONFIG_FILE}" generate --kernel "${KERNEL_VER}"; then
-            echo "ERROR: rustyuki failed generating UKI for ${KERNEL_VER}" >&2
-            echo "$(date -Iseconds): generate failed for ${KERNEL_VER}" > "${FAILURE_LOG_DIR}/${KERNEL_VER}.failed"
-            exit 0
-        fi
-        rm -f "${FAILURE_LOG_DIR}/${KERNEL_VER}.failed"
-        ;;
-    remove)
-        echo "rustyuki: reconciling UKI images following removal of ${KERNEL_VER}..."
-        "${RUSTYUKI_BIN}" --config "${CONFIG_FILE}" reconcile || true
-        rm -f "${FAILURE_LOG_DIR}/${KERNEL_VER}.failed"
-        ;;
-    *)
-        exit 0
-        ;;
-esac
-```
-
----
-
-## Lifecycle Triggers
-
-### 1. Kernel Installation (`add <kernel-version>`)
-
-When a new kernel package is installed:
-1. `kernel-install` invokes `90-rustyuki.install add <version> ...`.
-2. The hook invokes `rustyuki generate --kernel <version>`.
-3. RustyUKI builds the isolated initramfs and UKI for this specific kernel in staging, verifies the PE executable, durable-installs to `/EFI/Linux/linux-<version>.efi`, preserves `.prev.efi`, writes `.manifest.json`, and registers the boot entry.
-
-### 2. Kernel Removal (`remove <kernel-version>`)
-
-When an old kernel package is removed during system updates:
-1. `kernel-install` invokes `90-rustyuki.install remove <version> ...`.
-2. The hook executes `rustyuki reconcile`.
-3. `reconcile` queries installed kernels across all flavors (Fedora, CachyOS, custom RPMs), verifies active kernels, removes orphaned `linux-<version>.efi` files that carry RustyUKI manifests, and keeps foreign UKIs intact.
+An existing locally generated hook in `/etc/kernel/install.d/` takes precedence
+over the packaged copy in `/usr/lib/kernel/install.d/`. Regenerate an older
+local override with the updated `rustyuki install-hook --plugin-path …` command;
+do not replace a downstream policy override such as GOFR's.

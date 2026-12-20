@@ -11,6 +11,7 @@ pub mod esp;
 pub mod hook;
 pub mod install;
 pub mod kernel;
+pub mod kernel_update;
 pub mod model;
 pub mod privilege;
 

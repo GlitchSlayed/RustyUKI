@@ -18,6 +18,24 @@ pub fn install_uki_to_esp(
     backend: BootBackendType,
     keep_backup: bool,
 ) -> Result<InstalledUki> {
+    install_to_esp(artifact, output_dir, backend, keep_backup, true)
+}
+
+pub(crate) fn install_new_uki_to_esp(
+    artifact: &UkiArtifact,
+    output_dir: &Path,
+    backend: BootBackendType,
+) -> Result<InstalledUki> {
+    install_to_esp(artifact, output_dir, backend, false, false)
+}
+
+fn install_to_esp(
+    artifact: &UkiArtifact,
+    output_dir: &Path,
+    backend: BootBackendType,
+    keep_backup: bool,
+    replace: bool,
+) -> Result<InstalledUki> {
     fs::create_dir_all(output_dir).with_context(|| {
         format!(
             "failed creating destination directory {}",
@@ -99,13 +117,31 @@ pub fn install_uki_to_esp(
     }
 
     // Atomically rename staging file to final target
-    fs::rename(&staging_path, &final_uki_path).with_context(|| {
-        format!(
-            "failed atomic installation rename {} -> {}",
-            staging_path.display(),
-            final_uki_path.display()
+    let published = if replace {
+        fs::rename(&staging_path, &final_uki_path)
+    } else {
+        // Linux FAT supports RENAME_NOREPLACE: an update can never clobber an
+        // established image even if the file appeared after preflight.
+        use nix::fcntl::{renameat2, RenameFlags};
+        renameat2(
+            None,
+            &staging_path,
+            None,
+            &final_uki_path,
+            RenameFlags::RENAME_NOREPLACE,
         )
-    })?;
+        .map_err(|e| std::io::Error::from_raw_os_error(e as i32))
+    };
+    if let Err(error) = published {
+        let _ = fs::remove_file(&staging_path);
+        return Err(error).with_context(|| {
+            format!(
+                "failed atomic installation rename {} -> {}",
+                staging_path.display(),
+                final_uki_path.display()
+            )
+        });
+    }
 
     // Commit directory entry on FAT32
     sync_directory_entry(output_dir)?;
@@ -122,8 +158,12 @@ pub fn install_uki_to_esp(
     let manifest_json = serde_json::to_string_pretty(&manifest)
         .context("failed serializing UKI provenance manifest")?;
 
-    let mut m_file = File::create(&manifest_path)
-        .with_context(|| format!("failed creating manifest {}", manifest_path.display()))?;
+    let mut m_file = if replace {
+        File::create(&manifest_path)
+    } else {
+        File::create_new(&manifest_path)
+    }
+    .with_context(|| format!("failed creating manifest {}", manifest_path.display()))?;
     m_file.write_all(manifest_json.as_bytes())?;
     m_file
         .sync_all()
@@ -379,4 +419,43 @@ pub fn rollback_kernel_uki(output_dir: &Path, kernel_version: &str) -> Result<Pa
     }
 
     Ok(target_uki)
+}
+
+#[cfg(test)]
+mod guarded_install_tests {
+    use super::*;
+    use crate::model::KernelFlavor;
+
+    #[test]
+    fn new_only_preserves_existing_path_and_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let output = tmp.path().join("EFI/Linux");
+        let source = tmp.path().join("new.efi");
+        fs::create_dir_all(&output).unwrap();
+        fs::write(&source, b"new image").unwrap();
+        let prior = output.join("linux-6.12.1.efi");
+        let prior_manifest = output.join("linux-6.12.1.efi.manifest.json");
+        fs::write(&prior, b"known-good image").unwrap();
+        fs::write(&prior_manifest, b"known-good manifest").unwrap();
+        let mut artifact = UkiArtifact {
+            kernel_version: "6.12.1".to_owned(),
+            path: source,
+            sha256: "test".to_owned(),
+            size_bytes: 9,
+            cmdline_hash: "test".to_owned(),
+            flavor: KernelFlavor::Generic,
+        };
+
+        assert!(install_new_uki_to_esp(&artifact, &output, BootBackendType::Direct).is_err());
+        assert_eq!(fs::read(&prior).unwrap(), b"known-good image");
+        assert_eq!(fs::read(&prior_manifest).unwrap(), b"known-good manifest");
+        assert!(!output.join(".linux-6.12.1.efi.staging").exists());
+
+        artifact.kernel_version = "6.12.2".to_owned();
+        let installed =
+            install_new_uki_to_esp(&artifact, &output, BootBackendType::SystemdBoot).unwrap();
+        assert_eq!(fs::read(&installed.path).unwrap(), b"new image");
+        assert_eq!(fs::read(&prior).unwrap(), b"known-good image");
+        assert_eq!(fs::read(&prior_manifest).unwrap(), b"known-good manifest");
+    }
 }

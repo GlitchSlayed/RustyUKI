@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::path::Path;
 
 /// Inspects and validates a generated UKI PE binary.
@@ -12,11 +12,9 @@ pub struct ArtifactInspection {
 }
 
 pub fn inspect_pe_artifact(path: &Path) -> Result<ArtifactInspection> {
-    if !path.exists() {
-        bail!("artifact does not exist: {}", path.display());
-    }
-
-    let metadata = path
+    let mut file =
+        File::open(path).with_context(|| format!("failed opening {}", path.display()))?;
+    let metadata = file
         .metadata()
         .with_context(|| format!("failed reading metadata for {}", path.display()))?;
 
@@ -36,9 +34,6 @@ pub fn inspect_pe_artifact(path: &Path) -> Result<ArtifactInspection> {
         );
     }
 
-    let mut file =
-        File::open(path).with_context(|| format!("failed opening {}", path.display()))?;
-
     // Read DOS / PE header magic
     let mut header = [0u8; 2];
     file.read_exact(&mut header)
@@ -53,7 +48,10 @@ pub fn inspect_pe_artifact(path: &Path) -> Result<ArtifactInspection> {
         );
     }
 
-    let sha256 = compute_file_sha256(path)?;
+    file.rewind()
+        .with_context(|| format!("failed rewinding {} for SHA-256", path.display()))?;
+    let sha256 = hash_open_file(file)
+        .with_context(|| format!("failed hashing {} with SHA-256", path.display()))?;
 
     Ok(ArtifactInspection {
         file_size,
@@ -62,31 +60,69 @@ pub fn inspect_pe_artifact(path: &Path) -> Result<ArtifactInspection> {
     })
 }
 
-/// Computes SHA-256 checksum of a file.
+/// Computes standard SHA-256 over all file bytes.
 pub fn compute_file_sha256(path: &Path) -> Result<String> {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::Hasher;
+    let file = File::open(path).with_context(|| format!("failed opening {}", path.display()))?;
+    hash_open_file(file).with_context(|| format!("failed hashing {} with SHA-256", path.display()))
+}
 
-    let mut file = File::open(path)?;
-    let mut buffer = [0u8; 65536];
-    let mut hasher = DefaultHasher::new();
-    let mut total_read = 0u64;
+fn hash_open_file(file: File) -> Result<String> {
+    use std::process::{Command, Stdio};
 
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        hasher.write(&buffer[..n]);
-        total_read += n as u64;
+    // A fixed executable and open file as stdin avoid PATH and filename parsing.
+    let output = Command::new("/usr/bin/sha256sum")
+        .stdin(Stdio::from(file))
+        .output()
+        .context("failed running /usr/bin/sha256sum")?;
+    if !output.status.success() {
+        bail!(
+            "sha256sum failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let digest = std::str::from_utf8(&output.stdout)?
+        .strip_suffix("  -\n")
+        .context("unexpected sha256sum output")?;
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("invalid SHA-256 digest");
+    }
+    Ok(digest.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standard_known_answers_and_read_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("artifact.bin");
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(
+            compute_file_sha256(&path).unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        std::fs::write(&path, b"abc").unwrap();
+        assert_eq!(
+            compute_file_sha256(&path).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(compute_file_sha256(tmp.path()).is_err());
+        assert!(compute_file_sha256(&tmp.path().join("missing")).is_err());
     }
 
-    // Format as 64-char hex string
-    Ok(format!(
-        "{:016x}{:016x}{:016x}{:016x}",
-        hasher.finish(),
-        total_read,
-        hasher.finish() ^ total_read,
-        hasher.finish()
-    ))
+    #[test]
+    fn artifact_digest_covers_the_header_and_entire_large_payload() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("uki with spaces.efi");
+        let mut data = b"MZ".to_vec();
+        data.extend((0..2_000_000).map(|i| (i % 251) as u8));
+        std::fs::write(&path, &data).unwrap();
+        let inspect = inspect_pe_artifact(&path).unwrap();
+        assert_eq!(inspect.file_size, data.len() as u64);
+        assert_eq!(
+            inspect.sha256,
+            "dcd3e5826e7592ddd6de128b613200813a8a9f39f1974c7a8193e7bdf3c735da"
+        );
+    }
 }

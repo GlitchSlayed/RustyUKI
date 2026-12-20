@@ -17,6 +17,8 @@ Requires:       efibootmgr
 Requires:       systemd-boot
 Requires:       systemd-udev
 Requires:       binutils
+Requires:       /usr/bin/sha256sum
+Requires:       util-linux
 
 Recommends:     sbsign
 Recommends:     pesign
