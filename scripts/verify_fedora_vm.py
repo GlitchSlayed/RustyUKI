@@ -21,6 +21,7 @@ OVMF_PAIRS = (
     ("/usr/share/OVMF/OVMF_CODE.fd", "/usr/share/OVMF/OVMF_VARS.fd"),
     ("/usr/share/edk2/ovmf/OVMF_CODE.fd", "/usr/share/edk2/ovmf/OVMF_VARS.fd"),
     ("/usr/share/edk2/OVMF_CODE.fd", "/usr/share/edk2/OVMF_VARS.fd"),
+    ("/usr/share/edk2-ovmf/x64/OVMF_CODE.fd", "/usr/share/edk2-ovmf/x64/OVMF_VARS.fd"),
 )
 GUEST_ASSERTION = "RUSTYUKI_VM_ASSERTION_FAILED"
 DELIBERATE_ASSERTION = f"{GUEST_ASSERTION}: deliberate negative assertion"
@@ -72,9 +73,12 @@ def build_seed_iso(iso, phase, scenario, binary):
             "#cloud-config\nruncmd:\n"
             "  - |\n"
             "    set -eu\n"
+            "    exec >/dev/ttyS0 2>&1\n"
+            "    trap 'echo RUSTYUKI_VM_ASSERTION_FAILED: seed launcher failed; poweroff' EXIT\n"
             "    mkdir -p /run/rustyuki-seed\n"
             "    mount -o ro /dev/disk/by-label/cidata /run/rustyuki-seed\n"
-            f"    bash /run/rustyuki-seed/guest.sh {scenario} {phase}\n"
+            "    trap - EXIT\n"
+            f"    exec bash /run/rustyuki-seed/guest.sh {scenario} {phase}\n"
         )
         shutil.copy2(GUEST, seed / "guest.sh")
         if binary is not None and phase != "verify":
@@ -111,6 +115,10 @@ def classify_stage(returncode, serial, success_marker, timed_out=False, negative
     return Outcome("PASS")
 
 
+def kvm_startup_failed(returncode, serial, diagnostics):
+    return returncode != 0 and not serial.strip() and "failed to initialize kvm" in diagnostics
+
+
 class VMRunner:
     def __init__(self, work, artifacts, accel, ovmf_code, ovmf_vars, binary):
         self.work = work
@@ -119,6 +127,7 @@ class VMRunner:
         kvm = os.access("/dev/kvm", os.R_OK | os.W_OK)
         if accel == "kvm" and not kvm:
             raise RuntimeError("KVM requested but /dev/kvm is unavailable")
+        self.fallback = accel == "auto"
         self.accel = "kvm" if accel != "tcg" and kvm else "tcg"
         if ovmf_code is None:
             for code, vars_path in OVMF_PAIRS:
@@ -180,12 +189,21 @@ class VMRunner:
         except OSError as exc:
             return Outcome("FAIL", f"could not start QEMU: {exc}")
         output = serial.read_text(errors="replace") if serial.exists() else ""
+        diagnostics = qemu_log.read_text(errors="replace")
+        if self.fallback and self.accel == "kvm" and not timed_out and kvm_startup_failed(
+            returncode, output, diagnostics
+        ):
+            qemu_log.rename(self.artifacts / f"{stage}-kvm-startup.log")
+            self.accel = "tcg"
+            log(f"KVM unavailable for {stage}, retrying with TCG")
+            seed.unlink()
+            return self.run_stage(directory, scenario, phase, with_esp)
         outcome = classify_stage(returncode, output, f"{SUCCESS}: {stage}", timed_out,
                                  negative=scenario == "negative")
         if outcome.status == "FAIL":
             log(outcome.reason)
             print("\n".join(output.splitlines()[-35:]), flush=True)
-            print(qemu_log.read_text(errors="replace")[-4000:], flush=True)
+            print(diagnostics[-4000:], flush=True)
         return outcome
 
     def run_scenario(self, base, scenario, phases):
@@ -241,17 +259,17 @@ def main():
         for scenario in cases:
             backend, *phases = SCENARIOS.get(scenario, ("harness", "run"))
             for phase, outcome in vm.run_scenario(base, scenario, phases):
-                row = f"| {scenario} | {backend} | {phase} | {outcome.status} | {outcome.reason} |"
+                row = f"| {scenario} | {backend} | {phase} | {vm.accel.upper()} | {outcome.status} | {outcome.reason} |"
                 rows.append(row)
                 failed |= outcome.status == "FAIL"
                 log(row)
             if scenario == "negative" and outcome.status == "FAIL":
                 break
     report = [
-        f"### Fedora {args.release} UEFI ({vm.accel.upper()})",
+        f"### Fedora {args.release} UEFI",
         "",
-        "| Scenario | Backend | Stage | Result | Reason |",
-        "| --- | --- | --- | --- | --- |",
+        "| Scenario | Backend | Stage | Acceleration | Result | Reason |",
+        "| --- | --- | --- | --- | --- | --- |",
         *rows,
     ]
     (args.artifacts_dir / "results.md").write_text("\n".join(report) + "\n")

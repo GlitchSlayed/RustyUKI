@@ -39,7 +39,7 @@ jobs:
   vm-integration-tests:
     name: Fedora ${{ inputs.fedora_version || '45' }} UEFI Boot
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 115
     steps:
       - uses: actions/checkout@v7
         with:
@@ -47,7 +47,8 @@ jobs:
       - name: Install QEMU and OVMF
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q qemu-system-x86 qemu-utils ovmf genisoimage
+          sudo apt-get install -y -q acl qemu-system-x86 qemu-utils ovmf genisoimage
+          sudo udevadm settle
           if [[ -e /dev/kvm ]]; then
             sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           fi

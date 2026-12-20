@@ -1,6 +1,11 @@
 import unittest
 
-from scripts.verify_fedora_vm import DELIBERATE_ASSERTION, GUEST_ASSERTION, classify_stage
+from scripts.verify_fedora_vm import (
+    DELIBERATE_ASSERTION,
+    GUEST_ASSERTION,
+    classify_stage,
+    kvm_startup_failed,
+)
 
 
 MARKER = "RUSTYUKI_VM_STAGE_OK: A-verify"
@@ -37,3 +42,10 @@ class VMOutcomeTests(unittest.TestCase):
             classify_stage(-9, output, MARKER, timed_out=True, negative=True).status,
             "FAIL",
         )
+
+    def test_kvm_fallback_only_applies_before_guest_output(self):
+        diagnostics = "qemu-system-x86_64: failed to initialize kvm: Permission denied"
+        self.assertTrue(kvm_startup_failed(1, "", diagnostics))
+        self.assertFalse(kvm_startup_failed(1, "Fedora booted", diagnostics))
+        self.assertFalse(kvm_startup_failed(0, "", diagnostics))
+        self.assertFalse(kvm_startup_failed(1, "", "could not open disk"))
