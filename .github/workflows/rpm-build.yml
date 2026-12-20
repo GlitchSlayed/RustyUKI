@@ -29,7 +29,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Build and smoke-test RPM
-        run: ./scripts/build_rpm.sh
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          ./scripts/build_rpm.sh
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ inputs.artifact-prefix }}-fc${{ matrix.fedora }}
