@@ -18,7 +18,7 @@ fn test_esp_mountpoint() -> PathBuf {
 }
 
 use rustyuki::app::{
-    confirm, generate, install, resolve_generate_settings, status, GenerateSettings,
+    confirm, generate, install, reconcile, resolve_generate_settings, status, GenerateSettings,
 };
 use rustyuki::cli::GenerateArgs;
 use rustyuki::cmd::{CommandRunner, ProcessOutput};
@@ -572,11 +572,12 @@ Boot0008* Linux UKI 6.11.5-test	HD(...)
 }
 
 #[test]
-fn install_sets_bootnext_after_bootctl_update() {
+fn install_sets_bootnext_and_preserves_stale_uki_when_pruning_is_disabled() {
     let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp = TempDir::new().unwrap_or_else(|e| panic!("{e}"));
     let esp = test_esp_mountpoint();
-    let out = esp.join("EFI/Linux");
+    let fixtures = TempDir::new_in(&esp).unwrap();
+    let out = fixtures.path().join("EFI/Linux");
     let cmdline = temp.path().join("cmdline");
     let os_release = temp.path().join("os-release");
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{e}"));
@@ -709,7 +710,7 @@ Boot0001* Fedora	HD(...)
                 "--label".to_string(),
                 "Linux UKI 6.11.4-test".to_string(),
                 "--loader".to_string(),
-                r"\EFI\Linux\linux-6.11.4-test.efi".to_string(),
+                make_efi_loader_path(&esp, &final_out).unwrap(),
             ],
             output: Ok(ProcessOutput::default()),
         },
@@ -731,30 +732,12 @@ Boot0007* Linux UKI 6.11.4-test	HD(...)
             args: vec!["--bootnext".to_string(), "0007".to_string()],
             output: Ok(ProcessOutput::default()),
         },
-        ExpectedCall {
-            program: "rpm".to_string(),
-            args: vec![
-                "-qa".to_string(),
-                "--qf".to_string(),
-                "%{NAME} %{VERSION}-%{RELEASE}.%{ARCH}\n".to_string(),
-                "kernel*".to_string(),
-            ],
-            output: Ok(ProcessOutput {
-                stdout: "kernel-core 6.11.4-test.x86_64\n".to_string(),
-                stderr: String::new(),
-            }),
-        },
-        ExpectedCall {
-            program: "uname".to_string(),
-            args: vec!["-r".to_string()],
-            output: Ok(ProcessOutput {
-                stdout: "6.11.4-test\n".to_string(),
-                stderr: String::new(),
-            }),
-        },
     ]);
 
     let mut cfg = AppConfig::default();
+    cfg.bootloader.prune_stale_images = false;
+    let stale = write_managed_stale_uki(&out);
+
     cfg.uki.auto_detect_cmdline = false;
     cfg.uki.configured_cmdline = "root=/dev/test rw quiet".to_string();
     let settings = GenerateSettings {
@@ -770,6 +753,7 @@ Boot0007* Linux UKI 6.11.4-test	HD(...)
 
     let installed = install(&runner, &cfg, &settings).unwrap_or_else(|e| panic!("{e:#}"));
     assert_eq!(installed, final_out);
+    assert!(stale.is_file());
     runner.assert_no_pending();
 
     std::fs::remove_file(&final_out).ok();
@@ -777,6 +761,44 @@ Boot0007* Linux UKI 6.11.4-test	HD(...)
     std::fs::remove_dir(kernel_dir).ok();
     std::env::remove_var("RUSTYUKI_MODULES_DIR");
     std::env::remove_var("RUSTYUKI_SYSTEMD_UNIT_PATH");
+}
+
+fn write_managed_stale_uki(output: &Path) -> PathBuf {
+    std::fs::create_dir_all(output).unwrap();
+    let stale = output.join("linux-0.0.0-stale.efi");
+    std::fs::write(&stale, b"stale").unwrap();
+    let manifest = UkiManifest::new(
+        "0.0.0-stale",
+        "mock-sha256",
+        "mock-cmdline-hash",
+        BootBackendType::Direct,
+        KernelFlavor::Generic,
+    );
+    std::fs::write(
+        output.join("linux-0.0.0-stale.efi.manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    stale
+}
+
+#[test]
+fn reconcile_only_prunes_when_configured() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = TempDir::new().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.uki.sysroot = Some(temp.path().to_path_buf());
+    let settings = resolve_generate_settings(&cfg, &GenerateArgs::default(), "");
+    let stale = write_managed_stale_uki(&settings.output_dir);
+    let runner = MockRunner::new(vec![]);
+
+    cfg.bootloader.prune_stale_images = false;
+    reconcile(&runner, &cfg, &settings).unwrap();
+    assert!(stale.is_file());
+
+    cfg.bootloader.prune_stale_images = true;
+    reconcile(&runner, &cfg, &settings).unwrap();
+    assert!(!stale.exists());
 }
 
 #[test]

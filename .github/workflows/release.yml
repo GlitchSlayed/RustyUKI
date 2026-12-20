@@ -2,143 +2,67 @@ name: Release Qualification & Publication
 
 on:
   push:
-    tags:
-      - 'v*'
+    tags: ['v*']
   workflow_dispatch:
     inputs:
-      release_tag:
-        description: 'Release Tag (e.g. v0.2.0)'
-        required: true
-        type: string
-      skip_boot_qualification:
-        description: 'Bypass UEFI Boot Qualification (DANGEROUS: Release qualification requirement violated)'
-        required: false
+      publish:
+        description: Publish the selected version tag after qualification
         default: false
         type: boolean
 
 permissions:
-  contents: write
-
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  contents: read
 
 jobs:
+  validate-ref:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require a version tag for publication
+        if: github.event_name == 'push' || inputs.publish
+        run: |
+          if [[ "$GITHUB_REF_TYPE" != tag || ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Select a version tag (for example v0.2.0) before publishing."
+            exit 1
+          fi
+
+  checks:
+    needs: validate-ref
+    uses: ./.github/workflows/checks.yml
+
   qualify-boot:
-    name: Mandatory UEFI Boot Qualification Gate
-    if: github.event.inputs.skip_boot_qualification != 'true'
+    needs: validate-ref
     uses: ./.github/workflows/fedora-boot-integration.yml
     with:
       fedora_version: '45'
-      boot_backend: 'both'
-      scenario: 'all'
+      boot_backend: both
+      scenario: all
 
-  publish-official-release:
-    name: Build & Publish Release Packages
-    needs: qualify-boot
-    if: always() && (needs.qualify-boot.result == 'success' || github.event.inputs.skip_boot_qualification == 'true')
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        fedora_version: ['44', '45']
-    container:
-      image: fedora:${{ matrix.fedora_version }}
+  build-release:
+    needs: validate-ref
+    uses: ./.github/workflows/rpm-build.yml
+    with:
+      artifact-prefix: release-rpms
 
-    steps:
-      - name: Install build dependencies
-        run: |
-          dnf -y update
-          dnf -y install \
-            git \
-            rpm-build \
-            rpmdevtools \
-            cargo \
-            rust \
-            systemd-rpm-macros
-
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Mark workspace as a safe Git directory
-        run: git config --global --add safe.directory "${GITHUB_WORKSPACE}"
-
-      - name: Cache Cargo registry and target
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: cargo-release-fc${{ matrix.fedora_version }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-release-fc${{ matrix.fedora_version }}-
-
-      - name: Build SRPM/RPM using Fedora rpm macros
-        run: |
-          set -euo pipefail
-
-          version="$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)"
-          topdir="$(rpm --eval '%{_topdir}')"
-
-          rpmdev-setuptree
-
-          archive_dir="rustyuki-${version}"
-          tarball="${archive_dir}.tar.gz"
-
-          git archive --format=tar.gz --prefix="${archive_dir}/" -o "${topdir}/SOURCES/${tarball}" HEAD
-          cp .github/rpm/rustyuki.spec "${topdir}/SPECS/rustyuki.spec"
-
-          sed -i "s/^Version:.*/Version:        ${version}/" "${topdir}/SPECS/rustyuki.spec"
-
-          rpmbuild -ba "${topdir}/SPECS/rustyuki.spec"
-
-          mkdir -p dist
-          find "${topdir}/RPMS" -type f -name '*.rpm' -exec cp {} dist/ \;
-          find "${topdir}/SRPMS" -type f -name '*.src.rpm' -exec cp {} dist/ \;
-
-      - name: Smoke test installed RPM
-        run: |
-          dnf install -y dist/rustyuki-*.x86_64.rpm
-          rustyuki --version
-          test -f /usr/lib/kernel/install.d/90-rustyuki.install
-          test -f /etc/rustyuki/config.toml
-          test -f /usr/lib/systemd/system/rustyuki-boot-confirm.service
-
-      - name: Upload RPM artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: fedora-${{ matrix.fedora_version }}-release-rpms
-          path: dist/*
-          if-no-files-found: error
-
-  finalize-release:
-    name: Publish GitHub Release
-    needs: publish-official-release
-    runs-on: ubuntu-latest
+  publish-release:
+    needs: [checks, qualify-boot, build-release]
+    if: success() && (github.event_name == 'push' || inputs.publish)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
-
     steps:
-      - name: Download all release RPM artifacts
-        uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@v8
         with:
-          path: dist-all
+          pattern: release-rpms-fc*
+          path: dist
           merge-multiple: true
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ github.event.inputs.release_tag || github.ref_name }}
-          name: RustyUKI ${{ github.event.inputs.release_tag || github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          target_commitish: ${{ github.sha }}
+          name: RustyUKI ${{ github.ref_name }}
           generate_release_notes: true
           make_latest: true
-          files: dist-all/*
-          body: |
-            Official RustyUKI Release qualified through mandatory UEFI boot validation on Fedora.
-
-            - Commit: `${{ github.sha }}`
-            - Boot Qualification: Verified via QEMU/OVMF UEFI (systemd-boot & Direct UKI)
-            - Supported Distributions: Fedora 44 (`.fc44`), Fedora 45 (`.fc45`)
+          fail_on_unmatched_files: true
+          files: dist/*.rpm

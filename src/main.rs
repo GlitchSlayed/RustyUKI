@@ -47,8 +47,12 @@ fn run() -> Result<()> {
         cfg.bootloader.backend = backend;
     }
 
+    if cli.dry_run && !matches!(cli.command, Commands::Status) {
+        return preview(&cli, &cfg);
+    }
+
     let is_offline = cfg.uki.sysroot.is_some();
-    let runner = RealCommandRunner::new(cli.dry_run);
+    let runner = RealCommandRunner::new(false);
 
     match &cli.command {
         Commands::Generate(args) => {
@@ -117,7 +121,6 @@ fn run() -> Result<()> {
         }
         Commands::KernelUpdate { kernel_version } => {
             require_root_if_live(false)?;
-            anyhow::ensure!(!cli.dry_run, "kernel-update does not support dry-run");
             let uname = current_kernel(&runner)?;
             let settings = resolve_generate_settings(
                 &cfg,
@@ -151,6 +154,71 @@ fn run() -> Result<()> {
             let boot_num = confirm_backend(&runner, cfg.bootloader.backend, args.force)?;
             println!("confirmed {boot_num} as the permanent default boot entry");
         }
+    }
+
+    Ok(())
+}
+
+fn preview(cli: &Cli, cfg: &AppConfig) -> Result<()> {
+    match &cli.command {
+        Commands::Generate(args) | Commands::Install(args) => {
+            let running = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+            let settings = resolve_generate_settings(cfg, args, running.trim());
+            let operation = if matches!(cli.command, Commands::Install(_)) {
+                "install"
+            } else {
+                "generate"
+            };
+            let trial = if operation == "install" {
+                cfg.bootloader.trial_boot
+            } else {
+                args.boot_once
+            };
+            println!(
+                "Dry run: {operation} kernel {} in {} (ESP {}, cmdline {}, backend {}, trial boot {})",
+                settings.kernel_version,
+                settings.output_dir.display(),
+                settings.esp_path.display(),
+                settings.cmdline_file.display(),
+                settings.backend,
+                trial && settings.sysroot.is_none(),
+            );
+        }
+        Commands::Activate(args) => println!(
+            "Dry run: activate {} from {} using {} (ESP {}, trial boot {})",
+            args.kernel_version
+                .as_deref()
+                .unwrap_or("the running kernel"),
+            cfg.effective_output_dir().display(),
+            args.backend.unwrap_or(cfg.bootloader.backend),
+            cfg.effective_esp_path().display(),
+            args.trial && cfg.uki.sysroot.is_none(),
+        ),
+        Commands::Rollback(args) => println!(
+            "Dry run: restore the backup for {} in {}",
+            args.kernel_version
+                .as_deref()
+                .unwrap_or("the running kernel"),
+            cfg.effective_output_dir().display(),
+        ),
+        Commands::Reconcile => println!(
+            "Dry run: reconcile {} using {} (ESP {}, prune stale images {})",
+            cfg.effective_output_dir().display(),
+            cfg.bootloader.backend,
+            cfg.effective_esp_path().display(),
+            cfg.bootloader.prune_stale_images,
+        ),
+        Commands::InstallHook(args) => println!(
+            "Dry run: install kernel hook at {} using config {}",
+            args.plugin_path.display(),
+            cli.config.display(),
+        ),
+        Commands::Confirm(args) => println!(
+            "Dry run: assess boot health and confirm the current {} entry (force {})",
+            cfg.bootloader.backend, args.force,
+        ),
+        Commands::KernelUpdate { .. } => anyhow::bail!("kernel-update does not support dry-run"),
+        Commands::Status => unreachable!("status uses its read-only command path"),
     }
 
     Ok(())

@@ -1,0 +1,37 @@
+name: Build and smoke-test Fedora RPMs
+
+on:
+  workflow_call:
+    inputs:
+      artifact-prefix:
+        description: Prefix for the Fedora 44 and 45 artifacts
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Fedora ${{ matrix.fedora }} RPM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        fedora: ['44', '45']
+    container:
+      image: fedora:${{ matrix.fedora }}
+    steps:
+      - name: Install build dependencies
+        run: dnf install -y git rpm-build rpmdevtools cargo rust systemd-rpm-macros
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build and smoke-test RPM
+        run: ./scripts/build_rpm.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.artifact-prefix }}-fc${{ matrix.fedora }}
+          path: dist/*.rpm
+          if-no-files-found: error
