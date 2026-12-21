@@ -208,7 +208,9 @@ class VMRunner:
                 line for line in lines
                 if any(marker in line for marker in ("RUSTYUKI_VM_", "DataSource", "scripts-user", "runcmd"))
             ]
-            print("\n".join(milestones[-25:] + lines[-45:]), flush=True)
+            failure = next((i for i, line in enumerate(lines) if line.startswith(GUEST_ASSERTION)), None)
+            context = lines[max(0, failure - 60):failure + 1] if failure is not None else lines[-45:]
+            print("\n".join(milestones[-25:] + context), flush=True)
             print(diagnostics[-4000:], flush=True)
         return outcome
 
