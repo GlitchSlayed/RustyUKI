@@ -68,7 +68,9 @@ def build_seed_iso(iso, phase, scenario, binary):
         seed = Path(directory)
         (seed / "meta-data").write_text(f"instance-id: rustyuki-{scenario}-{phase}\n")
         shebang, guest_script = GUEST.read_text().split("\n", 1)
-        (seed / "user-data").write_text(f"{shebang}\nset -- {scenario} {phase}\n{guest_script}")
+        (seed / "user-data").write_text(
+            f'{shebang}\nif [ "$#" -eq 0 ]; then set -- {scenario} {phase}; fi\n{guest_script}'
+        )
         if binary is not None and phase != "verify":
             shutil.copy2(binary, seed / "rustyuki")
             shutil.copy2(REPO / "packaging/config.toml", seed / "config.toml")

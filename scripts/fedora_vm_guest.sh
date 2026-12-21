@@ -42,7 +42,7 @@ provision() {
     wait_for_device /dev/disk/by-label/cidata
     mount -o ro /dev/disk/by-label/cidata "$seed"
     echo 'RUSTYUKI_VM_PROVISION: installing Fedora packages'
-    install_packages install dracut systemd-ukify systemd-boot efibootmgr binutils dosfstools jq /usr/sbin/sfdisk
+    install_packages install dracut systemd-ukify systemd-boot efibootmgr binutils dosfstools jq util-linux
     install -Dm755 "$seed/rustyuki" /usr/bin/rustyuki
     install -Dm644 "$seed/config.toml" /etc/rustyuki/config.toml
     mkdir -p "$state"
@@ -124,7 +124,6 @@ case "$scenario:$phase" in
     B:verify)
         # Let cloud-final finish before checking the real userspace health.
         install -Dm755 "$0" /run/rustyuki-verify
-        sed -i '2d' /run/rustyuki-verify
         systemd-run --on-active=2s --unit=rustyuki-vm-confirm /run/rustyuki-verify B confirm
         ;;
     B:confirm)
