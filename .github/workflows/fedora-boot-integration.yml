@@ -96,11 +96,11 @@ jobs:
             "fedora:$FEDORA_RELEASE" bash -euc '
               dnf -y install createrepo_c
               packages=(dracut systemd-ukify systemd-boot efibootmgr binutils dosfstools jq util-linux)
-              if [[ "$2" == C ]]; then packages+=(kernel); fi
-              dnf -y --installroot=/var/tmp/guest-root --releasever="$1" --use-host-config \
-                --setopt=install_weak_deps=False install --downloadonly --destdir=/rpms "${packages[@]}"
+              if [[ "$1" == C ]]; then packages+=(kernel); fi
+              dnf -y --setopt=install_weak_deps=False download --resolve --alldeps \
+                --destdir=/rpms "${packages[@]}"
               createrepo_c /rpms
-            ' bash "$FEDORA_RELEASE" "$VM_SCENARIO"
+            ' bash "$VM_SCENARIO"
       - name: Run Fedora VM scenarios
         env:
           FEDORA_RELEASE: ${{ inputs.fedora_version || '45' }}

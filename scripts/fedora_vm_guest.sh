@@ -35,11 +35,16 @@ mount_esp() {
 install_packages() {
     local -a options=(--setopt=timeout=20 --setopt=retries=2 --setopt=install_weak_deps=False)
     if [[ -d "$seed/rpms" ]]; then
-        local release
+        local release key
         release=$(rpm -E %fedora)
+        key="/usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-$release-primary"
+        if [[ ! -r "$key" ]]; then
+            key="/etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-$release-primary"
+        fi
+        test -r "$key"
         options+=(--repofrompath="test-media,file://$seed/rpms" --repo=test-media
             --setopt=test-media.gpgcheck=True
-            --setopt="test-media.gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-${release}-x86_64")
+            --setopt="test-media.gpgkey=file://$key")
     fi
     timeout --kill-after=10s 180s dnf -y "${options[@]}" "$@"
 }
