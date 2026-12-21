@@ -96,19 +96,13 @@ jobs:
             "fedora:$FEDORA_RELEASE" bash -euc '
               dnf -y install createrepo_c
               packages=(dracut systemd-ukify systemd-boot efibootmgr binutils dosfstools jq util-linux)
+              # ukify requires the matching systemd build. Keep the Fedora Cloud
+              # companion packages on the same media so DNF can upgrade them together.
+              packages+=(systemd-networkd systemd-resolved systemd-udev systemd-pam
+                systemd-rpm-macros systemd-oomd-defaults systemd-container)
               if [[ "$1" == C ]]; then packages+=(kernel); fi
               dnf -y --setopt=install_weak_deps=False download --resolve --alldeps \
                 --destdir=/rpms "${packages[@]}"
-              # The Cloud image may have older systemd subpackages installed.
-              # Include the entire matching source build so DNF can upgrade them together.
-              systemd_build=$(dnf -q repoquery --available --latest-limit=1 --arch=x86_64 \
-                --queryformat "%{sourcerpm}" systemd)
-              systemd_packages=$(dnf -q repoquery --available --arch=x86_64,noarch \
-                --queryformat "%{name}-%{evr}.%{arch} %{sourcerpm}" "systemd*" |
-                awk -v "build=$systemd_build" "\$2 == build {print \$1}" | sort -u)
-              test -n "$systemd_packages"
-              mapfile -t companions <<<"$systemd_packages"
-              dnf -y download --destdir=/rpms "${companions[@]}"
               createrepo_c /rpms
             ' bash "$VM_SCENARIO"
       - name: Run Fedora VM scenarios
