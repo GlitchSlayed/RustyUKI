@@ -108,7 +108,25 @@ case "$scenario:$phase" in
         rustyuki install --kernel-version "$(uname -r)"
         systemctl disable rustyuki-boot-confirm.service
         assert_digest "$output/linux-$(uname -r).efi"
-        success provision
+        # Reboot through OVMF in the same process. This keeps the same
+        # acceleration, disk topology, and firmware variables for both boots.
+        install -Dm755 "$0" /usr/local/libexec/rustyuki-vm-systemd-check
+        cat > /etc/systemd/system/rustyuki-vm-systemd-check.service <<'UNIT'
+[Unit]
+After=cloud-final.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/rustyuki-vm-systemd-check A verify
+UNIT
+        cat > /etc/systemd/system/rustyuki-vm-systemd-check.timer <<'UNIT'
+[Timer]
+OnBootSec=15s
+[Install]
+WantedBy=timers.target
+UNIT
+        systemctl enable rustyuki-vm-systemd-check.timer
+        echo 'RUSTYUKI_VM_PROVISION: rebooting through the systemd-boot entry'
+        systemctl --no-block reboot
         ;;
     A:verify)
         assert_booted_uki

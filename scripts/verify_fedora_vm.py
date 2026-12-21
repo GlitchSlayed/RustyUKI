@@ -27,7 +27,7 @@ GUEST_ASSERTION = "RUSTYUKI_VM_ASSERTION_FAILED"
 DELIBERATE_ASSERTION = f"{GUEST_ASSERTION}: deliberate negative assertion"
 SUCCESS = "RUSTYUKI_VM_STAGE_OK"
 SCENARIOS = {
-    "A": ("systemd-boot", "provision", "verify"),
+    "A": ("systemd-boot", "reboot"),
     "B": ("direct", "provision", "verify"),
     "C": ("lifecycle", "run"),
     "D": ("recovery", "run"),
@@ -145,10 +145,12 @@ class VMRunner:
 
     def run_stage(self, directory, scenario, phase, with_esp):
         stage = f"{scenario}-{phase}"
+        guest_phase = "provision" if phase == "reboot" else phase
+        expected_stage = "A-verify" if phase == "reboot" else stage
         serial = self.artifacts / f"{stage}-serial.log"
         qemu_log = self.artifacts / f"{stage}-qemu.log"
         seed = directory / f"{phase}.iso"
-        build_seed_iso(seed, phase, scenario, self.binary, self.rpms)
+        build_seed_iso(seed, guest_phase, scenario, self.binary, self.rpms)
         cpu = "host" if self.accel == "kvm" else "max"
         command = [
             "qemu-system-x86_64",
@@ -199,7 +201,7 @@ class VMRunner:
             log(f"KVM unavailable for {stage}, retrying with TCG")
             seed.unlink()
             return self.run_stage(directory, scenario, phase, with_esp)
-        outcome = classify_stage(returncode, output, f"{SUCCESS}: {stage}", timed_out,
+        outcome = classify_stage(returncode, output, f"{SUCCESS}: {expected_stage}", timed_out,
                                  negative=scenario == "negative")
         if outcome.status == "FAIL":
             log(outcome.reason)
