@@ -67,20 +67,8 @@ def build_seed_iso(iso, phase, scenario, binary):
     with tempfile.TemporaryDirectory(dir=iso.parent, prefix="seed-") as directory:
         seed = Path(directory)
         (seed / "meta-data").write_text(f"instance-id: rustyuki-{scenario}-{phase}\n")
-        # Use a block scalar for the launcher and a standalone Bash script.
-        # Cloud-init preserves the shell's failure status and quoting this way.
-        (seed / "user-data").write_text(
-            "#cloud-config\nruncmd:\n"
-            "  - |\n"
-            "    set -eu\n"
-            "    exec >/dev/ttyS0 2>&1\n"
-            "    trap 'echo RUSTYUKI_VM_ASSERTION_FAILED: seed launcher failed; poweroff' EXIT\n"
-            "    mkdir -p /run/rustyuki-seed\n"
-            "    mount -o ro /dev/disk/by-label/cidata /run/rustyuki-seed\n"
-            "    trap - EXIT\n"
-            f"    exec bash /run/rustyuki-seed/guest.sh {scenario} {phase}\n"
-        )
-        shutil.copy2(GUEST, seed / "guest.sh")
+        shebang, guest_script = GUEST.read_text().split("\n", 1)
+        (seed / "user-data").write_text(f"{shebang}\nset -- {scenario} {phase}\n{guest_script}")
         if binary is not None and phase != "verify":
             shutil.copy2(binary, seed / "rustyuki")
             shutil.copy2(REPO / "packaging/config.toml", seed / "config.toml")
@@ -152,7 +140,7 @@ class VMRunner:
         command = [
             "qemu-system-x86_64",
             "-machine", f"q35,accel={self.accel}",
-            "-cpu", cpu, "-m", "2048", "-smp", "2",
+            "-cpu", cpu, "-m", "2048", "-smp", "1",
             "-nodefaults", "-display", "none", "-monitor", "none",
             "-drive", f"if=pflash,format=raw,readonly=on,file={self.code}",
             "-drive", f"if=pflash,format=raw,file={directory / 'vars.fd'}",
@@ -202,7 +190,12 @@ class VMRunner:
                                  negative=scenario == "negative")
         if outcome.status == "FAIL":
             log(outcome.reason)
-            print("\n".join(output.splitlines()[-35:]), flush=True)
+            lines = output.splitlines()
+            milestones = [
+                line for line in lines
+                if any(marker in line for marker in ("RUSTYUKI_VM_", "DataSource", "scripts-user", "runcmd"))
+            ]
+            print("\n".join(milestones[-25:] + lines[-45:]), flush=True)
             print(diagnostics[-4000:], flush=True)
         return outcome
 

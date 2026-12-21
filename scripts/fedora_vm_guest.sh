@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Runs inside disposable Fedora Cloud guests created by verify_fedora_vm.py.
 set -Eeuo pipefail
-exec >/dev/ttyS0 2>&1
+exec >>/dev/ttyS0 2>&1
 export LC_ALL=C SYSTEMD_COLORS=0 SYSTEMD_PAGER=cat
 
 scenario=$1
 phase=$2
+printf 'RUSTYUKI_VM_STAGE_START: %s-%s\n' "$scenario" "$phase"
 seed=/run/rustyuki-seed
 state=/var/lib/rustyuki-vm
 esp=/efi
@@ -31,12 +32,21 @@ mount_esp() {
     mountpoint -q "$esp" || mount "$esp_part" "$esp"
 }
 
+install_packages() {
+    timeout --kill-after=10s 180s dnf -y --setopt=timeout=20 --setopt=retries=2 "$@"
+}
+
 provision() {
     test -d "$vars"
-    dnf -y install dracut systemd-ukify systemd-boot efibootmgr binutils dosfstools jq
+    mkdir -p "$seed"
+    wait_for_device /dev/disk/by-label/cidata
+    mount -o ro /dev/disk/by-label/cidata "$seed"
+    echo 'RUSTYUKI_VM_PROVISION: installing Fedora packages'
+    install_packages install dracut systemd-ukify systemd-boot efibootmgr binutils dosfstools jq /usr/sbin/sfdisk
     install -Dm755 "$seed/rustyuki" /usr/bin/rustyuki
     install -Dm644 "$seed/config.toml" /etc/rustyuki/config.toml
     mkdir -p "$state"
+    echo 'RUSTYUKI_VM_PROVISION: preparing the dedicated EFI partition'
     wait_for_device "$esp_disk"
     printf 'label: gpt\nsize=+, type=U, name="rustyuki-esp"\n' | sfdisk "$esp_disk"
     wait_for_device "$esp_part"
@@ -113,7 +123,8 @@ case "$scenario:$phase" in
         ;;
     B:verify)
         # Let cloud-final finish before checking the real userspace health.
-        install -Dm755 "$seed/guest.sh" /run/rustyuki-verify
+        install -Dm755 "$0" /run/rustyuki-verify
+        sed -i '2d' /run/rustyuki-verify
         systemd-run --on-active=2s --unit=rustyuki-vm-confirm /run/rustyuki-verify B confirm
         ;;
     B:confirm)
@@ -133,7 +144,7 @@ case "$scenario:$phase" in
         provision
         sed -i 's/^backend = "systemd-boot"/backend = "direct"/' /etc/rustyuki/config.toml
         running=$(uname -r)
-        dnf -y upgrade kernel-core kernel-modules-core
+        install_packages upgrade kernel-core kernel-modules-core
         mapfile -t kernels < <(find /usr/lib/modules -mindepth 2 -maxdepth 2 -name vmlinuz -printf '%h\n' | sort -V)
         test "${#kernels[@]}" -ge 2
         updated=${kernels[-1]##*/}
