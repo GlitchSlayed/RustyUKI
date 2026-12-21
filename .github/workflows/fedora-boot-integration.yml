@@ -96,6 +96,9 @@ jobs:
             "fedora:$FEDORA_RELEASE" bash -euc '
               dnf -y install createrepo_c
               packages=(dracut systemd-ukify systemd-boot efibootmgr binutils dosfstools jq util-linux)
+              # ukify pulls an exact systemd version. Include the Cloud image companion
+              # packages so DNF can upgrade them together from the same media.
+              packages+=(systemd-networkd systemd-resolved systemd-udev systemd-pam systemd-rpm-macros)
               if [[ "$1" == C ]]; then packages+=(kernel); fi
               dnf -y --setopt=install_weak_deps=False download --resolve --alldeps \
                 --destdir=/rpms "${packages[@]}"
