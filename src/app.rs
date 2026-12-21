@@ -202,27 +202,9 @@ pub fn install(
 
     let (path, _entry) = generate(runner, cfg, settings, cfg.bootloader.trial_boot)?;
 
-    // Safe prune: only delete stale artifacts that belong to RustyUKI
-    let kernels = discover_installed_kernels(runner, settings.sysroot.as_deref())?;
-    let active_versions: Vec<String> = kernels.into_iter().map(|k| k.version).collect();
-
-    let running_kernel = if is_offline {
-        None
-    } else {
-        runner
-            .run("uname", &["-r"])
-            .ok()
-            .map(|o| o.stdout.trim().to_string())
-    };
-
-    let removed = prune_stale_ukis(
-        &settings.output_dir,
-        &active_versions,
-        running_kernel.as_deref(),
-    )?;
-
-    if !removed.is_empty() {
-        info!("Pruned {} stale RustyUKI image(s)", removed.len());
+    if cfg.bootloader.prune_stale_images {
+        let kernels = discover_installed_kernels(runner, settings.sysroot.as_deref())?;
+        prune_inactive(runner, settings, kernels)?;
     }
 
     Ok(path)
@@ -243,8 +225,20 @@ pub fn reconcile(
         let _ = generate(runner, cfg, &settings, false)?;
     }
 
+    if cfg.bootloader.prune_stale_images {
+        prune_inactive(runner, base, kernels)?;
+    }
+
+    Ok(())
+}
+
+fn prune_inactive(
+    runner: &dyn CommandRunner,
+    settings: &GenerateSettings,
+    kernels: Vec<KernelInfo>,
+) -> Result<()> {
     let active_versions: Vec<String> = kernels.into_iter().map(|k| k.version).collect();
-    let running = if base.sysroot.is_some() {
+    let running = if settings.sysroot.is_some() {
         None
     } else {
         runner
@@ -253,10 +247,9 @@ pub fn reconcile(
             .map(|o| o.stdout.trim().to_string())
     };
 
-    let removed = prune_stale_ukis(&base.output_dir, &active_versions, running.as_deref())?;
-
+    let removed = prune_stale_ukis(&settings.output_dir, &active_versions, running.as_deref())?;
     if !removed.is_empty() {
-        info!("Pruned {} stale image(s) during reconcile", removed.len());
+        info!("Pruned {} stale RustyUKI image(s)", removed.len());
     }
 
     Ok(())

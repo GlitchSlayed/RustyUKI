@@ -1,82 +1,53 @@
-name: checks
+name: Checks
 
 on:
-  push:
   pull_request:
+  workflow_call:
+  workflow_dispatch:
 
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+permissions:
+  contents: read
 
 jobs:
-  fedora-checks:
-    runs-on: ubuntu-latest
+  rust:
+    name: Rust (Fedora ${{ matrix.fedora }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        fedora_version: ['44', '45']
+        fedora: ['44', '45']
     container:
-      # Targets latest 2 Fedora releases
-      image: fedora:${{ matrix.fedora_version }}
+      image: fedora:${{ matrix.fedora }}
+    steps:
+      - name: Install check dependencies
+        run: dnf install -y cargo clippy coreutils gcc git rustfmt util-linux which
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cargo/registry
+          key: cargo-registry-fc${{ matrix.fedora }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --all-targets --locked
+
+  harness:
+    name: VM harness and workflow lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-
-      - name: Install check dependencies
-        run: |
-          dnf install -y \
-            bash \
-            cargo \
-            clippy \
-            gcc \
-            coreutils \
-            diffutils \
-            findutils \
-            grep \
-            rust \
-            rustfmt \
-            sed \
-            util-linux \
-            which \
-            shellcheck \
-            git
-
-      - name: Rust format check
-        run: cargo fmt --all --check
-
-      - name: Cache Cargo registry and dependencies
-        uses: actions/cache@v6
         with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: cargo-checks-fc${{ matrix.fedora_version }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-checks-fc${{ matrix.fedora_version }}-
-
-      - name: Rust unit/integration tests
-        run: |
-          if [[ -f Cargo.lock ]]; then
-            cargo test --all-targets --locked
-          else
-            cargo test --all-targets
-          fi
-
-      - name: Rust Clippy
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Rust compile check
-        run: |
-          if [[ -f Cargo.lock ]]; then
-            cargo check --all-targets --locked
-          else
-            cargo check --all-targets
-          fi
-
-      - name: Rust build
-        run: |
-          if [[ -f Cargo.lock ]]; then
-            cargo build --all-targets --locked
-          else
-            cargo build --all-targets
-          fi
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+      - name: Validate GitHub Actions
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -color
+      - name: Check guest and packaging scripts
+        run: shellcheck scripts/fedora_vm_guest.sh scripts/build_rpm.sh
+      - name: Test VM outcome classification
+        run: python3 -B -m unittest discover -s tests -p 'test_*.py' -v

@@ -108,77 +108,71 @@ ls -l ~/rpmbuild/SRPMS/*.rpm
 
 ---
 
-# Two-Tier CI/CD Architecture & Packaging
+## Continuous integration
 
-RustyUKI implements a two-tier continuous integration and deployment architecture designed to balance rapid developer feedback on every commit with exhaustive, real-system boot validation for scheduled qualification and release gates:
+Every PR runs formatting, strict Clippy and locked Rust tests on Fedora 44
+and 45, plus workflow lint, guest script lint, and VM harness unit tests.
+The Fedora build workflow also builds and installs both RPMs in their
+respective containers. The smoke test verifies the CLI, a dry-run install,
+the packaged config, the kernel-install hook, and the confirmation unit.
+Default-branch pushes run the same Rust checks.
 
-```mermaid
-flowchart TD
-    subgraph Tier1["Tier 1: Fast Fedora CI (Every Push & Pull Request)"]
-        Checks["checks.yml<br/>Fmt, Clippy, 44 Unit/Mock Tests, Cargo Check"]
-        Build["fedora-build.yml<br/>Fedora 44/45 RPM Packaging, Smoke Tests, Nightly Releases"]
-    end
+Default-branch pushes and nightly runs with new commits publish Fedora 44 and
+45 RPM prereleases tagged `rpm-nightly-YYYYMMDD-<short-sha>`. A manual
+dispatch can force a fresh build. These prereleases leave the official latest
+release in place.
 
-    subgraph Tier2["Tier 2: Real Fedora UEFI Boot CI (Weekly, Dispatch, Release Gates)"]
-        Boot["fedora-boot-integration.yml<br/>QEMU/OVMF UEFI Firmware Execution"]
-        SD["Scenario A: systemd-boot Type #2"]
-        Direct["Scenario B: Direct UEFI efibootmgr"]
-        Life["Scenario C: Kernel Lifecycle & Pruning"]
-        Rec["Scenario D: Rollback Recovery (.prev.efi)"]
-        Neg["Negative Verification Gate"]
-    end
+### Run checks locally
 
-    subgraph Release["Release Qualification Pipeline"]
-        Rel["release.yml<br/>Mandatory Boot Qualification Gate -> Official Release Packages"]
-    end
-
-    Push["Git Push / PR"] --> Tier1
-    Schedule["Weekly Cron / Dispatch / Tag"] --> Tier2
-    Rel --> Boot
+```bash
+cargo fmt --all --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --all-targets --locked
+python3 -B -m unittest discover -s tests -p 'test_*.py' -v
+actionlint
+shellcheck scripts/fedora_vm_guest.sh scripts/build_rpm.sh
 ```
 
----
+In a disposable Fedora 44 or 45 container with the build dependencies installed,
+run `./scripts/build_rpm.sh` from a checkout to build and install the RPMs for
+its committed revision.
 
-## Tier 1: Fast Fedora CI
+## Fedora UEFI boot tests
 
-### 1. Code Quality & Unit Tests (`checks.yml`)
-The workflow in [`.github/workflows/checks.yml`](../.github/workflows/checks.yml) runs across **Fedora 44** and **Fedora 45** containers on every push and PR:
-- **Cargo Format Check**: `cargo fmt --all -- --check`
-- **Strict Clippy**: `cargo clippy --all-targets --all-features -- -D warnings`
-- **Unit and Integration Tests**: 44 tests across `tests/integration_cli.rs` and `tests/backend_and_safety.rs` using mocked system calls (`MockRunner`).
-- **Cargo Caching**: Persistent caching of `~/.cargo/registry` and `target/` via `actions/cache@v4`.
+The complete Fedora 45 suite runs nightly, on demand, and as part of official
+release qualification. Manual runs also support Fedora 44 and individual
+scenarios. GitHub Actions runs each scenario as an independent job. The
+harness uses disposable QEMU overlays, OVMF variable files, and
+a dedicated 2 GiB GPT ESP mounted at `/efi` inside each guest. It verifies the
+downloaded Fedora Cloud image against the pinned manifest and uses KVM when
+available. Hosted jobs attach signed Fedora packages on the seed ISO so
+guest provisioning does not depend on access to external mirrors.
 
-### 2. Automated RPM Builds & Smoke Tests (`fedora-build.yml`)
-The workflow in [`.github/workflows/fedora-build.yml`](../.github/workflows/fedora-build.yml) validates RPM packaging:
-- **Clean Container Packaging**: Builds binary and source RPMs using Fedora RPM macros.
-- **Installation Smoke Test**: Verifies binary execution, kernel-install plugin (`90-rustyuki.install`), config file (`config.toml`), and boot confirmation unit (`rustyuki-boot-confirm.service`).
-- **Nightly Releases**: On pushes to `main`, packages and publishes an automated release tagged `rpm-nightly-YYYYMMDD-<short-sha>` with all `.rpm` and `.src.rpm` artifacts attached.
+| Scenario | Verification |
+|---|---|
+| Negative | A real guest emits a deliberate assertion and a contradictory success marker. Missing markers, startup errors, and timeouts fail the test. |
+| A | Firmware boots through systemd-boot; the selected Type #2 entry, UKI cmdline marker, kernel version, and installed manifest digest are checked. |
+| B | The direct UEFI trial entry is armed through BootNext, checked through BootCurrent, and promoted after healthy userspace. |
+| C | Reconciliation generates UKIs for two installed kernels, removes a retired managed image, and preserves a foreign image. |
+| D | Two installs create distinct UKIs, then repeated rollback restores the original bytes and preserves the backup slot. |
 
----
+On an x86-64 Linux test host with QEMU, OVMF, `genisoimage`, and Python 3.11+:
 
-## Tier 2: Real Fedora UEFI Boot CI (`fedora-boot-integration.yml`)
+```bash
+cargo build --release --locked
+python3 -B scripts/verify_fedora_vm.py --release 45 --scenario all
+```
 
-The workflow in [`.github/workflows/fedora-boot-integration.yml`](../.github/workflows/fedora-boot-integration.yml) executes genuine QEMU/OVMF UEFI virtual machine tests against official Fedora installations:
-- **Triggers**: Weekly schedule (`cron: '0 3 * * 0'`), manual `workflow_dispatch` (with release, backend, and scenario selectors), and `workflow_call` during release qualification.
-- **Hardware Virtualization**: Runs on `ubuntu-24.04` runners using KVM (`/dev/kvm`), with automated fallback to TCG emulation when KVM is unavailable.
-- **Dedicated 1GB ESP**: Provisions an isolated 1024MB FAT32 ESP drive attached to QEMU as `/dev/vdb` (mounted at `/efi`), ensuring multiple UKIs, backups, and kernel updates never face space constraints.
-- **Persistent Image Caching**: Caches verified Fedora base images in `tests/vm/cache/` using SHA-256 digests pinned in [`scripts/fedora_image_manifest.json`](../scripts/fedora_image_manifest.json).
-- **Disposable Overlays**: Tests never mutate the base image; every run uses a fresh qcow2 overlay and disposable `OVMF_VARS.fd`.
+Use `--accel tcg` for software emulation. Guest serial output, QEMU stderr,
+and the scenario report are available under `artifacts/vm_logs` or as workflow
+artifacts.
 
-### Scenarios Covered
-| Scenario | Backend | Description |
-|---|---|---|
-| **Scenario A** | `systemd-boot` | Fresh conversion from conventional Fedora GRUB to systemd-boot Type #2 UKI, firmware reboot, kernel assertion, and health verification (Mandatory release gate). |
-| **Scenario B** | `direct` | Registration and boot through Direct UEFI firmware entry via `efibootmgr`, trial boot assessment, and boot confirmation (`rustyuki confirm`). |
-| **Scenario C** | Lifecycle | Multiple kernel versions, automated UKI generation, reconciliation, and safe pruning retaining active and fallback slots. |
-| **Scenario D** | Recovery | Rollback recovery preserving `.prev.efi` fallback slot intact for repeatable recovery operations. |
-| **Negative Verification** | Safety Gate | Deliberately simulates guest assertion failures to verify the harness detects errors and never emits false passes. |
+## Official releases
 
----
+Pushing a version tag runs Rust checks, the Fedora 44 and 45 RPM smoke tests,
+and the complete Fedora 45 UEFI suite against that revision. All three jobs
+must pass before either RPM is published as part of the official release.
 
-## Release Qualification Gate (`release.yml`)
-
-The workflow in [`.github/workflows/release.yml`](../.github/workflows/release.yml) ensures that no release is published without passing real UEFI boot qualification:
-1. Triggers on tag pushes (`v*`) or manual release dispatch.
-2. Invokes `fedora-boot-integration.yml` on the exact release commit.
-3. Only upon successful execution of all UEFI boot scenarios does it build the official Fedora 44 & 45 RPM packages and publish the GitHub Release.
+Manually dispatch **Release Qualification & Publication** with publication
+disabled to validate any branch or tag without creating a release. To publish
+manually, dispatch from a version tag and enable publication.

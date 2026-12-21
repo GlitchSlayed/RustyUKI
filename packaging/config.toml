@@ -56,7 +56,7 @@ trial_boot = true
 # Keep previous working UKI as .prev.efi fallback slot
 keep_backup = true
 
-# Automatically prune stale UKIs during reconciliation
+# Automatically prune stale managed UKIs after installation or reconciliation
 prune_stale_images = true
 
 [signing]

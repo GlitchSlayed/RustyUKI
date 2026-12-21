@@ -10,7 +10,7 @@ pub struct Cli {
     #[arg(short = 'v', action = ArgAction::Count, global = true)]
     pub verbose: u8,
 
-    /// Dry run: print actions without performing command execution.
+    /// Dry run: preview changes without applying them.
     #[arg(long, global = true)]
     pub dry_run: bool,
 
@@ -89,11 +89,11 @@ pub struct GenerateArgs {
     /// Set the new EFI entry as the one-time next boot target instead of changing default.
     #[arg(long)]
     pub boot_once: bool,
-    /// Explicit target sysroot directory.
-    #[arg(long)]
+    // Parsed once as a global option. Kept for callers of the generation API.
+    #[arg(skip)]
     pub sysroot: Option<PathBuf>,
-    /// Bootloader backend override.
-    #[arg(long)]
+    // Parsed once as a global option. Kept for callers of the generation API.
+    #[arg(skip)]
     pub backend: Option<BootBackendType>,
 }
 
@@ -106,8 +106,7 @@ pub struct ActivateArgs {
     /// One-time trial boot flag.
     #[arg(long)]
     pub trial: bool,
-    /// Bootloader backend override.
-    #[arg(long)]
+    #[arg(skip)]
     pub backend: Option<BootBackendType>,
 }
 

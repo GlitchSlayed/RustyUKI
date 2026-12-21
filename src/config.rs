@@ -30,6 +30,8 @@ pub struct BootConfig {
     pub trial_boot: bool,
     /// Whether to keep previous working UKI as .prev.efi fallback.
     pub keep_backup: bool,
+    /// Remove owned UKIs for uninstalled kernels after installation or reconciliation.
+    pub prune_stale_images: bool,
     /// Enable systemd-boot boot counting where supported (+3-0.efi).
     pub boot_counting: bool,
 }
@@ -40,6 +42,7 @@ impl Default for BootConfig {
             backend: BootBackendType::Direct,
             trial_boot: true,
             keep_backup: true,
+            prune_stale_images: true,
             boot_counting: true,
         }
     }

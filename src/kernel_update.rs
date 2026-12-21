@@ -103,8 +103,10 @@ fn loader_string(vars: &Path, name: &str) -> Result<Option<String>> {
         "malformed EFI variable {name}"
     );
     let value = data[4..]
-        .chunks_exact(2)
-        .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|bytes| u16::from_le_bytes(*bytes))
         .collect::<Vec<_>>();
     ensure!(value.last() == Some(&0), "unterminated EFI variable {name}");
     ensure!(

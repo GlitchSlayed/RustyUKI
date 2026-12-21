@@ -2,192 +2,128 @@ name: Fedora Boot Integration
 
 on:
   schedule:
-    # Weekly run every Sunday at 03:00 UTC
-    - cron: '0 3 * * 0'
+    - cron: '0 3 * * *'
   workflow_dispatch:
     inputs:
       fedora_version:
-        description: 'Target Fedora Release'
-        required: true
+        description: Fedora release
+        type: choice
         default: '45'
-        type: choice
-        options:
-          - '45'
-          - '44'
+        options: ['44', '45']
       boot_backend:
-        description: 'Boot Backend to Test'
-        required: true
-        default: 'both'
+        description: Backend when running the full suite
         type: choice
-        options:
-          - 'both'
-          - 'systemd-boot'
-          - 'direct'
-      test_profile:
-        description: 'Test Environment Profile'
-        required: true
-        default: 'standard'
-        type: choice
-        options:
-          - 'standard'
-          - 'workstation'
+        default: both
+        options: [both, systemd-boot, direct]
       scenario:
-        description: 'Scenario Selection'
-        required: true
-        default: 'all'
+        description: Scenario to run
         type: choice
-        options:
-          - 'all'
-          - 'A'
-          - 'B'
-          - 'C'
-          - 'D'
-          - 'negative'
+        default: all
+        options: [all, A, B, C, D, negative]
   workflow_call:
     inputs:
       fedora_version:
-        description: 'Target Fedora Release'
-        required: false
+        type: string
         default: '45'
-        type: string
       boot_backend:
-        description: 'Boot Backend to Test'
-        required: false
-        default: 'both'
         type: string
+        default: both
       scenario:
-        description: 'Scenario Selection'
-        required: false
-        default: 'all'
         type: string
+        default: all
 
 permissions:
   contents: read
 
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-
 jobs:
-  vm-integration-tests:
-    name: Fedora ${{ inputs.fedora_version || '45' }} UEFI Boot (${{ inputs.boot_backend || 'both' }})
+  select-scenarios:
+    name: Select boot scenarios
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      scenarios: ${{ steps.select.outputs.scenarios }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - id: select
+        env:
+          VM_SCENARIO: ${{ inputs.scenario || 'all' }}
+          VM_BACKEND: ${{ inputs.boot_backend || 'both' }}
+        run: |
+          case "$VM_SCENARIO:$VM_BACKEND" in
+            all:both) scenarios='["negative","A","B","C","D"]' ;;
+            all:systemd-boot) scenarios='["negative","A"]' ;;
+            all:direct) scenarios='["negative","B"]' ;;
+            A:*|B:*|C:*|D:*|negative:*) scenarios=$(jq -cn --arg scenario "$VM_SCENARIO" '[$scenario]') ;;
+            *) echo "::error::Unknown scenario or backend"; exit 1 ;;
+          esac
+          echo "scenarios=$scenarios" >> "$GITHUB_OUTPUT"
 
-      - name: Install QEMU and virtualization host packages
+  vm-integration-tests:
+    needs: select-scenarios
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: ${{ fromJSON(needs.select-scenarios.outputs.scenarios) }}
+    name: Fedora ${{ inputs.fedora_version || '45' }} UEFI (${{ matrix.scenario }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install QEMU and OVMF
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q \
-            qemu-system-x86 \
-            qemu-utils \
-            ovmf \
-            genisoimage \
-            python3
-
-      - name: Verify KVM virtualization availability
-        id: kvm-check
-        run: |
-          if [ -e /dev/kvm ]; then
-            echo "KVM acceleration available at /dev/kvm"
-            sudo chmod 666 /dev/kvm || true
-            echo "has_kvm=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "WARNING: /dev/kvm not found; QEMU will execute via TCG emulation."
-            echo "has_kvm=false" >> "$GITHUB_OUTPUT"
+          sudo apt-get install -y -q acl qemu-system-x86 qemu-utils ovmf genisoimage
+          sudo udevadm settle
+          if [[ -e /dev/kvm ]]; then
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           fi
-
-      - name: Cache Cargo dependencies and target
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: cargo-host-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-host-${{ runner.os }}-
-
-      - name: Cache Fedora base VM images
-        id: cache-fedora-vm
-        uses: actions/cache@v6
+      - uses: actions/cache@v6
         with:
           path: tests/vm/cache
-          key: fedora-vm-cache-v1-${{ inputs.fedora_version || '45' }}-${{ hashFiles('scripts/fedora_image_manifest.json') }}
-          restore-keys: |
-            fedora-vm-cache-v1-${{ inputs.fedora_version || '45' }}-
-            fedora-vm-cache-v1-
-
-      - name: Build RustyUKI release binary
-        run: cargo build --release
-
-      - name: Run Fedora VM integration scenarios
-        id: run-scenarios
+          key: fedora-vm-${{ inputs.fedora_version || '45' }}-${{ hashFiles('scripts/fedora_image_manifest.json') }}
+      - name: Build release binary
+        if: matrix.scenario != 'negative'
+        run: cargo build --release --locked
+      - name: Prepare signed Fedora packages for the guest
+        if: matrix.scenario != 'negative'
         env:
-          TARGET_RELEASE: ${{ inputs.fedora_version || '45' }}
-          TARGET_SCENARIO: ${{ inputs.scenario || 'all' }}
-          TARGET_BACKEND: ${{ inputs.boot_backend || 'both' }}
-          CACHE_HIT: ${{ steps.cache-fedora-vm.outputs.cache-hit || 'false' }}
-          HAS_KVM: ${{ steps.kvm-check.outputs.has_kvm }}
+          FEDORA_RELEASE: ${{ inputs.fedora_version || '45' }}
+          VM_SCENARIO: ${{ matrix.scenario }}
         run: |
-          mkdir -p artifacts/vm_logs
-
-          # Map backend choice to scenario if specific backend requested
-          SCENARIO_ARG="${TARGET_SCENARIO}"
-          if [ "${TARGET_SCENARIO}" = "all" ]; then
-            if [ "${TARGET_BACKEND}" = "systemd-boot" ]; then
-              SCENARIO_ARG="A"
-            elif [ "${TARGET_BACKEND}" = "direct" ]; then
-              SCENARIO_ARG="B"
-            fi
+          mkdir -p guest-rpms
+          docker run --rm --volume "$PWD/guest-rpms:/rpms" \
+            "fedora:$FEDORA_RELEASE" bash -euc '
+              dnf -y install createrepo_c
+              packages=(dracut systemd-ukify systemd-boot efibootmgr binutils dosfstools jq util-linux)
+              # ukify requires the matching systemd build. Keep the Fedora Cloud
+              # companion packages on the same media so DNF can upgrade them together.
+              packages+=(systemd-networkd systemd-resolved systemd-udev systemd-pam
+                systemd-rpm-macros systemd-oomd-defaults systemd-container)
+              if [[ "$1" == C ]]; then packages+=(kernel); fi
+              dnf -y --setopt=install_weak_deps=False download --resolve --alldeps \
+                --destdir=/rpms "${packages[@]}"
+              createrepo_c /rpms
+            ' bash "$VM_SCENARIO"
+      - name: Run Fedora VM scenarios
+        env:
+          FEDORA_RELEASE: ${{ inputs.fedora_version || '45' }}
+          VM_SCENARIO: ${{ matrix.scenario }}
+        run: |
+          args=(--release "$FEDORA_RELEASE" --scenario "$VM_SCENARIO")
+          if [[ "$VM_SCENARIO" != negative ]]; then args+=(--rpms-dir guest-rpms); fi
+          python3 -B scripts/verify_fedora_vm.py "${args[@]}"
+      - name: Write job summary
+        if: always()
+        run: |
+          if [[ -f artifacts/vm_logs/results.md ]]; then
+            cat artifacts/vm_logs/results.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'No scenario report was produced. See the failed step and any VM diagnostics.' >> "$GITHUB_STEP_SUMMARY"
           fi
-
-          ./scripts/verify_fedora_vm.py \
-            --release "${TARGET_RELEASE}" \
-            --scenario "${SCENARIO_ARG}" \
-            --accel auto \
-            --cache-dir tests/vm/cache \
-            --artifacts-dir artifacts/vm_logs
-
-      - name: Generate GitHub Actions Job Summary
+      - uses: actions/upload-artifact@v7
         if: always()
-        env:
-          TARGET_RELEASE: ${{ inputs.fedora_version || '45' }}
-          TARGET_BACKEND: ${{ inputs.boot_backend || 'both' }}
-          CACHE_HIT: ${{ steps.cache-fedora-vm.outputs.cache-hit || 'false' }}
-          HAS_KVM: ${{ steps.kvm-check.outputs.has_kvm }}
-        run: |
-          QEMU_VER="$(qemu-system-x86_64 --version | head -n 1)"
-          COMMIT_SHA="$(git rev-parse HEAD)"
-
-          cat << SUMMARY_EOF >> "$GITHUB_STEP_SUMMARY"
-          ## 🚀 RustyUKI Fedora UEFI Boot Integration Results
-
-          | Metric | Value |
-          |---|---|
-          | **Target Fedora Release** | Fedora ${TARGET_RELEASE} |
-          | **RustyUKI Commit** | \`${COMMIT_SHA}\` |
-          | **Boot Backend Tested** | \`${TARGET_BACKEND}\` |
-          | **Virtualization Acceleration** | \`${HAS_KVM == 'true' && 'KVM (Hardware-accelerated)' || 'TCG (Software Emulation)'}\` |
-          | **Host Hypervisor** | \`${QEMU_VER}\` |
-          | **Base Image Cache Status** | \`${CACHE_HIT == 'true' && 'CACHE HIT' || 'CACHE MISS (Downloaded & Verified)'}\` |
-          | **Overall Test Status** | **${{ steps.run-scenarios.outcome == 'success' && '✅ PASSED' || '❌ FAILED' }}** |
-
-          ### Scenarios Executed
-          - **Scenario A (systemd-boot)**: BLS Type #2 automatic UKI discovery, UKI generation & installation, firmware boot, kernel verification.
-          - **Scenario B (Direct UKI)**: NVRAM registration via \`efibootmgr\`, firmware boot entry execution, trial boot confirmation.
-          - **Scenario C (Kernel Lifecycle)**: Staged multi-kernel updates, reconciliation, and automated pruning.
-          - **Scenario D (Recovery & Durability)**: Fallback slot (\`.prev.efi\`) preservation and repeated recovery testing.
-          - **Negative Verification**: Safety harness verification ensuring deliberate guest assertion failures produce non-zero exit codes.
-
-          Diagnostics and serial console logs are preserved in workflow artifacts below.
-          SUMMARY_EOF
-
-      - name: Upload VM serial logs and diagnostic artifacts
-        if: always()
-        uses: actions/upload-artifact@v7
         with:
-          name: fedora-${{ inputs.fedora_version || '45' }}-vm-logs-${{ github.run_number }}
-          path: artifacts/vm_logs/*
-          if-no-files-found: ignore
+          name: fedora-${{ inputs.fedora_version || '45' }}-vm-${{ matrix.scenario }}-logs-${{ github.run_attempt }}
+          path: artifacts/vm_logs/
+          if-no-files-found: warn

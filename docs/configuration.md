@@ -112,7 +112,7 @@ token = ""
 | `backend` | String | `"systemd-boot"` | Boot backend: `"systemd-boot"` (default) for standardized Type #2 UKIs under `/EFI/Linux/` or `"direct"` for Direct UEFI firmware execution. |
 | `trial_boot` | Boolean | `true` | Arms a one-time trial boot (`BootNext` or `bootctl set-oneshot`) during installation. |
 | `keep_backup` | Boolean | `true` | Preserves the previous UKI as `linux-<version>.prev.efi` for instant rollback. |
-| `prune_stale_images` | Boolean | `true` | Cleans up UKIs for uninstalled kernels during reconciliation, verifying provenance sidecars (`.manifest.json`). |
+| `prune_stale_images` | Boolean | `true` | Cleans up UKIs for uninstalled kernels after installation or reconciliation, verifying provenance sidecars (`.manifest.json`). |
 
 ### `[signing]` Section
 
