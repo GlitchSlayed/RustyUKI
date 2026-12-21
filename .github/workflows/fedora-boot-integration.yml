@@ -85,11 +85,30 @@ jobs:
       - name: Build release binary
         if: matrix.scenario != 'negative'
         run: cargo build --release --locked
+      - name: Prepare signed Fedora packages for the guest
+        if: matrix.scenario != 'negative'
+        env:
+          FEDORA_RELEASE: ${{ inputs.fedora_version || '45' }}
+          VM_SCENARIO: ${{ matrix.scenario }}
+        run: |
+          mkdir -p guest-rpms
+          docker run --rm --volume "$PWD/guest-rpms:/rpms" \
+            "fedora:$FEDORA_RELEASE" bash -euc '
+              dnf -y install createrepo_c
+              packages=(dracut systemd-ukify systemd-boot efibootmgr binutils dosfstools jq util-linux)
+              if [[ "$2" == C ]]; then packages+=(kernel); fi
+              dnf -y --installroot=/var/tmp/guest-root --releasever="$1" --use-host-config \
+                --setopt=install_weak_deps=False install --downloadonly --destdir=/rpms "${packages[@]}"
+              createrepo_c /rpms
+            ' bash "$FEDORA_RELEASE" "$VM_SCENARIO"
       - name: Run Fedora VM scenarios
         env:
           FEDORA_RELEASE: ${{ inputs.fedora_version || '45' }}
           VM_SCENARIO: ${{ matrix.scenario }}
-        run: python3 -B scripts/verify_fedora_vm.py --release "$FEDORA_RELEASE" --scenario "$VM_SCENARIO"
+        run: |
+          args=(--release "$FEDORA_RELEASE" --scenario "$VM_SCENARIO")
+          if [[ "$VM_SCENARIO" != negative ]]; then args+=(--rpms-dir guest-rpms); fi
+          python3 -B scripts/verify_fedora_vm.py "${args[@]}"
       - name: Write job summary
         if: always()
         run: |

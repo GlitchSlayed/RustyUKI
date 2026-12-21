@@ -63,17 +63,27 @@ def ensure_cached_image(release, cache):
     return target
 
 
-def build_seed_iso(iso, phase, scenario, binary):
+def build_seed_iso(iso, phase, scenario, binary, rpms):
     with tempfile.TemporaryDirectory(dir=iso.parent, prefix="seed-") as directory:
         seed = Path(directory)
         (seed / "meta-data").write_text(f"instance-id: rustyuki-{scenario}-{phase}\n")
-        shebang, guest_script = GUEST.read_text().split("\n", 1)
         (seed / "user-data").write_text(
-            f'{shebang}\nif [ "$#" -eq 0 ]; then set -- {scenario} {phase}; fi\n{guest_script}'
+            "#!/bin/bash\n"
+            "set -e\n"
+            "exec >>/dev/ttyS0 2>&1\n"
+            "mkdir -p /run/rustyuki-seed\n"
+            "mount -o ro /dev/disk/by-label/cidata /run/rustyuki-seed\n"
+            "install -m 755 /run/rustyuki-seed/guest.sh /run/rustyuki-scenario\n"
+            "echo 'RUSTYUKI_VM_LAUNCH: starting the guest verification unit'\n"
+            "systemd-run --on-active=1s --property=After=cloud-final.service "
+            f"--unit=rustyuki-scenario /run/rustyuki-scenario {scenario} {phase}\n"
         )
+        shutil.copy2(GUEST, seed / "guest.sh")
         if binary is not None and phase != "verify":
             shutil.copy2(binary, seed / "rustyuki")
             shutil.copy2(REPO / "packaging/config.toml", seed / "config.toml")
+            if rpms is not None:
+                shutil.copytree(rpms, seed / "rpms")
         subprocess.run(
             ["genisoimage", "-quiet", "-output", str(iso), "-volid", "cidata",
              "-joliet", "-rock", str(seed)],
@@ -110,10 +120,11 @@ def kvm_startup_failed(returncode, serial, diagnostics):
 
 
 class VMRunner:
-    def __init__(self, work, artifacts, accel, ovmf_code, ovmf_vars, binary):
+    def __init__(self, work, artifacts, accel, ovmf_code, ovmf_vars, binary, rpms):
         self.work = work
         self.artifacts = artifacts
         self.binary = binary
+        self.rpms = rpms
         kvm = os.access("/dev/kvm", os.R_OK | os.W_OK)
         if accel == "kvm" and not kvm:
             raise RuntimeError("KVM requested but /dev/kvm is unavailable")
@@ -137,7 +148,7 @@ class VMRunner:
         serial = self.artifacts / f"{stage}-serial.log"
         qemu_log = self.artifacts / f"{stage}-qemu.log"
         seed = directory / f"{phase}.iso"
-        build_seed_iso(seed, phase, scenario, self.binary)
+        build_seed_iso(seed, phase, scenario, self.binary, self.rpms)
         cpu = "host" if self.accel == "kvm" else "max"
         command = [
             "qemu-system-x86_64",
@@ -229,6 +240,7 @@ def main():
     parser.add_argument("--work-dir", type=Path)
     parser.add_argument("--artifacts-dir", type=Path, default=REPO / "artifacts/vm_logs")
     parser.add_argument("--binary", type=Path, default=REPO / "target/release/rustyuki")
+    parser.add_argument("--rpms-dir", type=Path, help="Local Fedora RPM repository to attach to the guest")
     parser.add_argument("--accel", choices=["auto", "kvm", "tcg"], default="auto")
     parser.add_argument("--ovmf-code", type=Path)
     parser.add_argument("--ovmf-vars", type=Path)
@@ -237,6 +249,8 @@ def main():
         parser.error("--ovmf-code and --ovmf-vars must be provided together")
     if args.scenario != "negative" and not args.binary.is_file():
         parser.error("release binary missing, run cargo build --release --locked or pass --binary")
+    if args.rpms_dir and not (args.rpms_dir / "repodata/repomd.xml").is_file():
+        parser.error("--rpms-dir must contain Fedora RPMs and repodata/repomd.xml")
     if args.work_dir:
         args.work_dir.mkdir(parents=True, exist_ok=True)
     args.artifacts_dir.mkdir(parents=True, exist_ok=True)
@@ -246,7 +260,8 @@ def main():
     failed = False
     with tempfile.TemporaryDirectory(dir=args.work_dir, prefix="rustyuki-vm-") as work:
         vm = VMRunner(Path(work), args.artifacts_dir, args.accel, args.ovmf_code,
-                      args.ovmf_vars, args.binary if args.scenario != "negative" else None)
+                      args.ovmf_vars, args.binary if args.scenario != "negative" else None,
+                      args.rpms_dir)
         for scenario in cases:
             backend, *phases = SCENARIOS.get(scenario, ("harness", "run"))
             for phase, outcome in vm.run_scenario(base, scenario, phases):

@@ -145,7 +145,8 @@ scenarios. GitHub Actions runs each scenario as an independent job. The
 harness uses disposable QEMU overlays, OVMF variable files, and
 a dedicated 2 GiB GPT ESP mounted at `/efi` inside each guest. It verifies the
 downloaded Fedora Cloud image against the pinned manifest and uses KVM when
-available.
+available. Hosted jobs attach signed Fedora packages on the seed ISO so
+guest provisioning does not depend on access to external mirrors.
 
 | Scenario | Verification |
 |---|---|

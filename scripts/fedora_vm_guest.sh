@@ -33,14 +33,19 @@ mount_esp() {
 }
 
 install_packages() {
-    timeout --kill-after=10s 180s dnf -y --setopt=timeout=20 --setopt=retries=2 "$@"
+    local -a options=(--setopt=timeout=20 --setopt=retries=2 --setopt=install_weak_deps=False)
+    if [[ -d "$seed/rpms" ]]; then
+        local release
+        release=$(rpm -E %fedora)
+        options+=(--repofrompath="test-media,file://$seed/rpms" --repo=test-media
+            --setopt=test-media.gpgcheck=True
+            --setopt="test-media.gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-${release}-x86_64")
+    fi
+    timeout --kill-after=10s 180s dnf -y "${options[@]}" "$@"
 }
 
 provision() {
     test -d "$vars"
-    mkdir -p "$seed"
-    wait_for_device /dev/disk/by-label/cidata
-    mount -o ro /dev/disk/by-label/cidata "$seed"
     echo 'RUSTYUKI_VM_PROVISION: installing Fedora packages'
     install_packages install dracut systemd-ukify systemd-boot efibootmgr binutils dosfstools jq util-linux
     install -Dm755 "$seed/rustyuki" /usr/bin/rustyuki
@@ -122,11 +127,6 @@ case "$scenario:$phase" in
         success provision
         ;;
     B:verify)
-        # Let cloud-final finish before checking the real userspace health.
-        install -Dm755 "$0" /run/rustyuki-verify
-        systemd-run --on-active=2s --unit=rustyuki-vm-confirm /run/rustyuki-verify B confirm
-        ;;
-    B:confirm)
         assert_booted_uki
         current=$(efi_value BootCurrent)
         test "$current" = "$(<"$state/boot-next")"
@@ -143,7 +143,7 @@ case "$scenario:$phase" in
         provision
         sed -i 's/^backend = "systemd-boot"/backend = "direct"/' /etc/rustyuki/config.toml
         running=$(uname -r)
-        install_packages upgrade kernel-core kernel-modules-core
+        install_packages install kernel
         mapfile -t kernels < <(find /usr/lib/modules -mindepth 2 -maxdepth 2 -name vmlinuz -printf '%h\n' | sort -V)
         test "${#kernels[@]}" -ge 2
         updated=${kernels[-1]##*/}
